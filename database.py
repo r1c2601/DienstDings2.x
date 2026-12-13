@@ -359,6 +359,10 @@ class DatabaseRepository:
             )
             if 'annual_leave_days' not in emp_cols:
                 conn.execute("ALTER TABLE employees ADD COLUMN annual_leave_days REAL NOT NULL DEFAULT 30.0")
+            if 'carryover_leave_days' not in emp_cols:
+                conn.execute("ALTER TABLE employees ADD COLUMN carryover_leave_days REAL NOT NULL DEFAULT 0.0")
+            if 'allow_leave_carryover' not in emp_cols:
+                conn.execute("ALTER TABLE employees ADD COLUMN allow_leave_carryover INTEGER NOT NULL DEFAULT 1")
             sp_cols = {r[1] for r in conn.execute('PRAGMA table_info(shift_plan_entries)').fetchall()}
             if 'cover_start' not in sp_cols:
                 conn.execute("ALTER TABLE shift_plan_entries ADD COLUMN cover_start TEXT NOT NULL DEFAULT ''")
@@ -1783,6 +1787,35 @@ class DatabaseRepository:
         }
 
     # --- Personal-Massenbearbeitung (schützt strikt PNr, Name, Vorname, PSA-Seriennr., Verfügbarkeitsmatrix) ---
+
+    def set_leave_carryover(
+        self,
+        actor_username: str,
+        employee_id: int,
+        carryover_days: float,
+        allow_carryover: bool = True,
+    ) -> Tuple[bool, str]:
+        days_val = max(0.0, round(float(carryover_days or 0.0), 1))
+        allow_int = 1 if allow_carryover else 0
+        with self._connect() as conn:
+            emp = conn.execute("SELECT nachname, vorname FROM employees WHERE id = ?", (int(employee_id),)).fetchone()
+            if not emp:
+                return False, "Mitarbeiter nicht gefunden."
+            conn.execute(
+                "UPDATE employees SET carryover_leave_days = ?, allow_leave_carryover = ? WHERE id = ?",
+                (days_val, allow_int, int(employee_id)),
+            )
+            self._write_audit(
+                conn,
+                actor_username,
+                "LEAVE_CARRYOVER",
+                "employee",
+                int(employee_id),
+                f"{emp['nachname']}, {emp['vorname']}",
+                f"Übertrag={days_val:.1f} AT, Übertrag erlaubt={allow_int}",
+            )
+        return True, f"Resturlaub-Übertrag ({days_val:.1f} AT, erlaubt={'ja' if allow_int else 'nein'}) gespeichert."
+
     def bulk_update_employees(
         self,
         actor_username: str,
@@ -2061,7 +2094,7 @@ class DatabaseRepository:
     # --- Urlaubsplanung, Resturlaub & Sperrzeiten ---
     def list_leave_requests(self, location_filter: Optional[str] = None) -> List[Dict[str, Any]]:
         sql = """
-            SELECT lr.*, e.pos_nr, e.nachname, e.vorname, e.default_bereich, e.location_name, e.annual_leave_days
+            SELECT lr.*, e.pos_nr, e.nachname, e.vorname, e.default_bereich, e.location_name, e.annual_leave_days, e.carryover_leave_days, e.allow_leave_carryover
             FROM leave_requests lr
             JOIN employees e ON e.id = lr.employee_id
             WHERE 1=1
@@ -2073,7 +2106,7 @@ class DatabaseRepository:
         sql += " ORDER BY lr.date_from DESC, lr.id DESC"
         with self._connect() as conn:
             rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-        # Resturlaub pro Mitarbeiter berechnen (genehmigte 'U'-Tage)
+        # Resturlaub inkl. optionaler Resturlaub-Übertragung berechnen (genehmigte 'U'-Tage)
         used_by_emp: Dict[int, float] = {}
         for r in rows:
             if r.get("leave_type") == "U" and r.get("status") == "genehmigt":
@@ -2082,7 +2115,10 @@ class DatabaseRepository:
         for r in rows:
             eid = int(r["employee_id"])
             annual = float(r.get("annual_leave_days", 30.0) or 30.0)
-            r["remaining_leave_days"] = round(annual - used_by_emp.get(eid, 0.0), 1)
+            allow_co = int(r.get("allow_leave_carryover", 1) or 0) == 1
+            co_days = float(r.get("carryover_leave_days", 0.0) or 0.0) if allow_co else 0.0
+            r["carryover_leave_days_effective"] = round(co_days, 1)
+            r["remaining_leave_days"] = round((annual + co_days) - used_by_emp.get(eid, 0.0), 1)
         return rows
 
     def save_leave_request(

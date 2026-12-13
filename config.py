@@ -4,7 +4,7 @@ import sys
 from typing import Any, Dict, Optional, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v2.2.0"
+APP_VERSION = "v2.2.1"
 TARGET_DB_SCHEMA_VERSION = 2
 
 GERMAN_STATES = [
@@ -351,6 +351,7 @@ AUDIT_ACTION_LABELS = {
     "LEAVE_DELETE": "Urlaub/Abwesenheit gelöscht",
     "BLOCK_PERIOD_SAVE": "Urlaubssperrzeit gespeichert",
     "KEY_HANDOVER": "Schlüsselbewegung verbucht",
+    "LEAVE_CARRYOVER": "Resturlaub-Übertrag geändert",
 }
 
 DEFAULT_ITEM_MODULE_LABEL = "Schlüsselverwaltung"

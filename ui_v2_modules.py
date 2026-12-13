@@ -1170,11 +1170,27 @@ class PlanningV2WorkbenchWidget(QWidget):
         self.lv_status = QComboBox()
         self.lv_status.addItems(["beantragt", "genehmigt", "abgelehnt"])
         self.lv_note = QLineEdit()
+        from PySide6.QtWidgets import QDoubleSpinBox
+        self.lv_carryover_spin = QDoubleSpinBox()
+        self.lv_carryover_spin.setRange(0.0, 60.0)
+        self.lv_carryover_spin.setSingleStep(0.5)
+        self.lv_carryover_spin.setDecimals(1)
+        self.lv_carryover_spin.setSuffix(" AT")
+        self.lv_allow_carryover_chk = QCheckBox("Resturlaub-Übertrag erlaubt")
+        self.lv_allow_carryover_chk.setChecked(True)
+        btn_save_co = QPushButton("Übertrag speichern")
+        btn_save_co.clicked.connect(self._on_save_carryover)
+        co_row = QHBoxLayout()
+        co_row.addWidget(self.lv_carryover_spin)
+        co_row.addWidget(self.lv_allow_carryover_chk)
+        co_row.addWidget(btn_save_co)
+        co_row.addStretch()
         form.addRow("Mitarbeiter:", self.lv_emp)
         form.addRow("Art (U / K / Frei):", self.lv_type)
         form.addRow("Von:", self.lv_from)
         form.addRow("Bis:", self.lv_to)
         form.addRow("Status:", self.lv_status)
+        form.addRow("Resturlaub-Übertrag:", co_row)
         form.addRow("Hinweis:", self.lv_note)
         v.addLayout(form)
 
@@ -1340,6 +1356,24 @@ class PlanningV2WorkbenchWidget(QWidget):
             ok, msg = self.repo.delete_shift_definition(self.get_actor_cb(), int(did))
             (self._msg.information if ok else self._msg.warning)(self, "Schichtvorlage", msg)
             self.reload_all()
+
+
+    def _on_save_carryover(self) -> None:
+        if not self.ensure_unlocked_cb():
+            return
+        eid = self.lv_emp.currentData()
+        if eid is None:
+            return
+        ok, msg = self.repo.set_leave_carryover(
+            self.get_actor_cb(),
+            int(eid),
+            float(self.lv_carryover_spin.value()),
+            allow_carryover=self.lv_allow_carryover_chk.isChecked(),
+        )
+        (self._msg.information if ok else self._msg.warning)(self, "Resturlaub-Übertrag", msg)
+        if ok:
+            self.reload_all()
+            self.on_changed_cb()
 
     def _on_save_leave(self) -> None:
         if not self.ensure_unlocked_cb():
