@@ -1,6 +1,7 @@
 from typing import Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -659,3 +660,150 @@ class EmployeeMatrixTabWidget(QWidget):
         payload["latest_end"] = (self.matrix_table.item(r, 9).text() if self.matrix_table.item(r, 9) else "").strip()
         payload["medical_notes"] = (self.matrix_table.item(r, 10).text() if self.matrix_table.item(r, 10) else "").strip()
         self._on_save_cb(emp_id, payload)
+
+
+class CompatibilityMatrixTabWidget(QWidget):
+    """Kompatibilitätsmatrix: links & oben Namen, Abteilungsfilter inkl. 'Alle', grüner Haken / gelber Kreis / rotes Kreuz."""
+
+    CYCLE_ORDER = ["ok", "qual", "conflict"]
+    STATE_DISPLAY = {
+        "ok": ("✓", "#DCFCE7", "#14532D", "Grüner Haken: Passt"),
+        "qual": ("◐", "#FEF08A", "#713F12", "Gelber Kreis: Qualifikation / Hinweis"),
+        "conflict": ("✕", "#FECACA", "#7F1D1D", "Rotes Kreuz: Konflikt"),
+    }
+
+    def __init__(self, on_save_cell_cb=None, parent=None):
+        super().__init__(parent)
+        self._on_save_cell_cb = on_save_cell_cb
+        self._all_emps = []
+        self._filtered_emps = []
+        self._pairs = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 10)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Abteilung / Bereich:"))
+        self.dept_filter_cb = QComboBox()
+        self.dept_filter_cb.addItem("Alle")
+        self.dept_filter_cb.currentTextChanged.connect(self._apply_filter)
+        top.addWidget(self.dept_filter_cb)
+
+        self.reason_edit = QLineEdit()
+        self.reason_edit.setPlaceholderText("Optionaler Grund (z. B. Qualifikation oder Konflikt)...")
+        top.addWidget(QLabel("Grund:"))
+        top.addWidget(self.reason_edit, 1)
+
+        self.btn_save = QPushButton("Matrix-Änderung speichern")
+        self.btn_save.clicked.connect(self._emit_save)
+        top.addWidget(self.btn_save)
+        layout.addLayout(top)
+
+        hint = QLabel(
+            "Klick auf eine Zelle wechselt zwischen ✓ (grüner Haken), ◐ (gelber Kreis) und ✕ (rotes Kreuz) "
+            "und spiegelt A ↔ B automatisch. Mit 'Alle' lassen sich Mitarbeitende verschiedener Abteilungen kombinieren."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #475569; font-size: 12px;")
+        layout.addWidget(hint)
+
+        self.matrix_table = QTableWidget(0, 0)
+        self.matrix_table.cellClicked.connect(self._on_cell_clicked)
+        layout.addWidget(self.matrix_table, 1)
+
+    @staticmethod
+    def _pair_key(a_id: int, b_id: int):
+        return (min(a_id, b_id), max(a_id, b_id))
+
+    def load_matrix(self, employees, departments, pair_states):
+        self._all_emps = list(employees or [])
+        self._pairs = {}
+        for k, v in (pair_states or {}).items():
+            if isinstance(k, tuple) and len(k) == 2:
+                self._pairs[self._pair_key(int(k[0]), int(k[1]))] = dict(v)
+
+        cur_dept = self.dept_filter_cb.currentText() or "Alle"
+        self.dept_filter_cb.blockSignals(True)
+        self.dept_filter_cb.clear()
+        self.dept_filter_cb.addItem("Alle")
+        for d in (departments or []):
+            if d and d != "Alle":
+                self.dept_filter_cb.addItem(d)
+        idx = self.dept_filter_cb.findText(cur_dept)
+        self.dept_filter_cb.setCurrentIndex(idx if idx >= 0 else 0)
+        self.dept_filter_cb.blockSignals(False)
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        sel = self.dept_filter_cb.currentText() or "Alle"
+        if sel == "Alle":
+            self._filtered_emps = list(self._all_emps)
+        else:
+            self._filtered_emps = [e for e in self._all_emps if (e.get("default_bereich") or "").strip() == sel]
+        self._rebuild_grid()
+
+    def _rebuild_grid(self) -> None:
+        n = len(self._filtered_emps)
+        labels = [f"{e.get('nachname')}, {e.get('vorname')}" for e in self._filtered_emps]
+        self.matrix_table.blockSignals(True)
+        self.matrix_table.setRowCount(n)
+        self.matrix_table.setColumnCount(n)
+        self.matrix_table.setVerticalHeaderLabels(labels)
+        self.matrix_table.setHorizontalHeaderLabels(labels)
+
+        for r in range(n):
+            emp_r = self._filtered_emps[r]
+            for c in range(n):
+                emp_c = self._filtered_emps[c]
+                it = QTableWidgetItem()
+                it.setTextAlignment(Qt.AlignCenter)
+                if r == c:
+                    it.setText("—")
+                    it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+                    it.setBackground(QColor("#E2E8F0"))
+                    it.setForeground(QColor("#64748B"))
+                else:
+                    info = self._pairs.get(self._pair_key(int(emp_r["id"]), int(emp_c["id"])), {"state": "ok", "reason": ""})
+                    st = info.get("state") if info.get("state") in self.CYCLE_ORDER else "ok"
+                    sym, bg, fg, desc = self.STATE_DISPLAY[st]
+                    it.setText(sym)
+                    it.setBackground(QColor(bg))
+                    it.setForeground(QColor(fg))
+                    it.setToolTip(f"{desc}{(' – ' + info['reason']) if info.get('reason') else ''}")
+                self.matrix_table.setItem(r, c, it)
+
+        self.matrix_table.blockSignals(False)
+        self.matrix_table.resizeColumnsToContents()
+
+    def _on_cell_clicked(self, row: int, col: int) -> None:
+        if row == col or row >= len(self._filtered_emps) or col >= len(self._filtered_emps):
+            return
+        emp_a = self._filtered_emps[row]
+        emp_b = self._filtered_emps[col]
+        pkey = self._pair_key(int(emp_a["id"]), int(emp_b["id"]))
+        cur = self._pairs.get(pkey, {"state": "ok", "reason": ""})
+        cur_st = cur.get("state") if cur.get("state") in self.CYCLE_ORDER else "ok"
+        next_st = self.CYCLE_ORDER[(self.CYCLE_ORDER.index(cur_st) + 1) % len(self.CYCLE_ORDER)]
+        reason_txt = self.reason_edit.text().strip() or cur.get("reason") or ""
+        self._pairs[pkey] = {"state": next_st, "reason": reason_txt, "a_id": pkey[0], "b_id": pkey[1]}
+        self._rebuild_grid()
+
+    def _emit_save(self) -> None:
+        if not self._on_save_cell_cb:
+            return
+        rows = sorted({idx.row() for idx in self.matrix_table.selectedIndexes()})
+        cols = sorted({idx.column() for idx in self.matrix_table.selectedIndexes()})
+        if rows and cols and not (len(rows) == 1 and len(cols) == 1 and rows[0] == cols[0]):
+            r, c = rows[0], cols[0]
+            if r != c:
+                a_id = int(self._filtered_emps[r]["id"])
+                b_id = int(self._filtered_emps[c]["id"])
+                pkey = self._pair_key(a_id, b_id)
+                info = self._pairs.get(pkey, {"state": "ok", "reason": ""})
+                info["reason"] = self.reason_edit.text().strip()
+                self._pairs[pkey] = info
+                self._on_save_cell_cb(pkey[0], pkey[1], info.get("state", "ok"), info.get("reason", ""))
+                return
+        for (a_id, b_id), info in self._pairs.items():
+            self._on_save_cell_cb(a_id, b_id, info.get("state", "ok"), info.get("reason", ""))

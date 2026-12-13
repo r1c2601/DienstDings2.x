@@ -1254,3 +1254,38 @@ class DatabaseRepository:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
             return [dict(r) for r in rows]
+
+    def list_crew_compatibility_pairs(self):
+        pairs = {}
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='branch_crew_matrix'").fetchone() is not None
+            if not has_tbl:
+                return pairs
+            for r in conn.execute("SELECT emp_a_id, emp_b_id, state, reason FROM branch_crew_matrix").fetchall():
+                a, b = min(int(r["emp_a_id"]), int(r["emp_b_id"])), max(int(r["emp_a_id"]), int(r["emp_b_id"]))
+                if a != b:
+                    pairs[(a, b)] = {"state": r["state"], "reason": r["reason"] or ""}
+        return pairs
+
+    def save_crew_compatibility_pair(self, actor_username: str, emp_a_id: int, emp_b_id: int, state: str, reason: str = ""):
+        if emp_a_id == emp_b_id:
+            return False, "Gleiche Person kann nicht gegen sich selbst gesetzt werden."
+        a_id, b_id = min(int(emp_a_id), int(emp_b_id)), max(int(emp_a_id), int(emp_b_id))
+        st = state if state in ("ok", "qual", "conflict") else "ok"
+        clean_reason = (reason or "").strip()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='branch_crew_matrix'").fetchone() is not None
+            if not has_tbl:
+                return False, "Tabelle branch_crew_matrix noch nicht vorhanden."
+            conn.execute(
+                """
+                INSERT INTO branch_crew_matrix (branch_id, emp_a_id, emp_b_id, state, reason, updated_at)
+                VALUES (NULL, ?, ?, ?, ?, ?)
+                ON CONFLICT(branch_id, emp_a_id, emp_b_id) DO UPDATE SET
+                    state = excluded.state, reason = excluded.reason, updated_at = excluded.updated_at
+                """,
+                (a_id, b_id, st, clean_reason, now),
+            )
+            self._write_audit(conn, actor_username, "EMP_UPDATE", "branch_crew_matrix", None, f"MA #{a_id} ↔ MA #{b_id}", f"Status: {st} ({clean_reason})")
+        return True, "Kompatibilitätsmatrix gespeichert."

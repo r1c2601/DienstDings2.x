@@ -52,6 +52,7 @@ from ui_dialogs import (
 )
 from ui_handover_v2 import HandoverModuleWidget
 from ui_v2_modules import (
+    CompatibilityMatrixTabWidget,
     EmployeeMatrixTabWidget,
     FleetManagerWidget,
     KeyManagementWidget,
@@ -249,6 +250,7 @@ class MainWindow(QMainWindow):
         self._load_month_table()
         self._load_employees_table()
         self._load_matrix_tab()
+        self._load_compat_tab()
         self._load_planning_table()
         self._load_tours_widget()
         self._load_fleet_widget()
@@ -268,6 +270,8 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._build_employees_page(), "Personalstammdaten")
         self.matrix_tab = EmployeeMatrixTabWidget(on_save_cb=self._on_save_matrix_row)
         tabs.addTab(self.matrix_tab, "Einsatzmatrix")
+        self.compat_tab = CompatibilityMatrixTabWidget(on_save_cell_cb=self._on_save_compat_cell)
+        tabs.addTab(self.compat_tab, "Kompatibilitätsmatrix")
         return tabs
 
     def _build_settings_tabs(self) -> QWidget:
@@ -1010,3 +1014,16 @@ class MainWindow(QMainWindow):
             for c_idx, txt in enumerate(vals):
                 self.audit_table.setItem(r_idx, c_idx, QTableWidgetItem(txt))
         self.audit_table.resizeColumnsToContents()
+
+    def _load_compat_tab(self) -> None:
+        if not hasattr(self, "compat_tab"):
+            return
+        emps = self.repo.list_employees(include_inactive=False, location_filter=self._cur_loc())
+        depts = self.repo.get_department_names()
+        pairs = self.repo.list_crew_compatibility_pairs()
+        self.compat_tab.load_matrix(emps, depts, pairs)
+
+    def _on_save_compat_cell(self, a_id: int, b_id: int, state: str, reason: str) -> None:
+        ok, msg = self.repo.save_crew_compatibility_pair(self._actor(), a_id, b_id, state, reason)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Kompatibilitätsmatrix", msg)
+        self._load_audit_table()
