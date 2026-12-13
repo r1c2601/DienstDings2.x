@@ -1,6 +1,6 @@
 import os
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QColor, QPixmap
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -107,14 +108,24 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.planning_widget = PlanningWidget()
         self.stack.addWidget(self.planning_widget)                 # 0: Dienst-/Urlaubsplanung
-        self.tour_widget = TourPlanningWidget()
+        self.tour_widget = TourPlanningWidget(
+            on_save_tour_cb=self._on_save_tour,
+            on_delete_tour_cb=self._on_delete_tour,
+        )
         self.stack.addWidget(self.tour_widget)                     # 1: Tourenplanung
-        self.fleet_widget = FleetManagerWidget()
+        self.fleet_widget = FleetManagerWidget(
+            on_save_vehicle_cb=self._on_save_vehicle,
+            on_delete_vehicle_cb=self._on_delete_vehicle,
+            on_save_expense_cb=self._on_save_expense,
+        )
         self.stack.addWidget(self.fleet_widget)                    # 2: Fuhrparkverwaltung
         self.stack.addWidget(self._build_time_tracking_tabs())     # 3: Zeiterfassung (Tabs: Tageserfassung & Monatsübersicht)
         self.handover_widget = HandoverModuleWidget(app_title=self.repo.get_app_title())
         self.stack.addWidget(self.handover_widget)                 # 4: Ausgabe / Rücknahme
-        self.keys_widget = KeyManagementWidget()
+        self.keys_widget = KeyManagementWidget(
+            on_save_key_cb=self._on_save_key,
+            on_delete_key_cb=self._on_delete_key,
+        )
         self.stack.addWidget(self.keys_widget)                     # 5: Schlüsselverwaltung
         self.stack.addWidget(self._build_employees_tabs())         # 6: Personalstammdaten (Tabs: Stammdaten & Einsatzmatrix)
         self.stack.addWidget(self._build_settings_tabs())          # 7: Einstellungen (inkl. Bereiche & Standorte)
@@ -235,6 +246,9 @@ class MainWindow(QMainWindow):
         self._load_employees_table()
         self._load_matrix_tab()
         self._load_planning_table()
+        self._load_tours_widget()
+        self._load_fleet_widget()
+        self._load_keys_widget()
         self._load_areas_lists()
         self._load_settings_form()
         self._load_audit_table()
@@ -258,6 +272,65 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._build_areas_page(), "Bereiche & Standorte")
         return tabs
 
+    # --- Fahrzeuge / Touren / Schlüssel ---
+    def _load_fleet_widget(self) -> None:
+        if hasattr(self, "fleet_widget"):
+            self.fleet_widget.load_data(self.repo.list_vehicles(), self.repo.list_vehicle_expenses())
+
+    def _on_save_vehicle(self, data: Dict[str, Any], vid: Optional[int]) -> None:
+        ok, msg = self.repo.create_or_update_vehicle(self._actor(), data, vehicle_id=vid)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Fuhrpark", msg)
+        if ok:
+            self.fleet_widget.clear_vehicle_form()
+            self._refresh_all()
+
+    def _on_delete_vehicle(self, vid: int) -> None:
+        if QMessageBox.question(self, "Fahrzeug löschen", "Ausgewähltes Fahrzeug wirklich löschen?") == QMessageBox.Yes:
+            ok, msg = self.repo.delete_vehicle(self._actor(), vid)
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Fuhrpark", msg)
+            self._refresh_all()
+
+    def _on_save_expense(self, data: Dict[str, Any]) -> None:
+        ok, msg = self.repo.record_vehicle_expense(self._actor(), data)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Beleg übernehmen", msg)
+        if ok:
+            self._refresh_all()
+
+    def _load_tours_widget(self) -> None:
+        if hasattr(self, "tour_widget"):
+            self.tour_widget.load_tours(self.repo.list_tours())
+
+    def _on_save_tour(self, data: Dict[str, Any], tid: Optional[int]) -> None:
+        ok, msg = self.repo.create_or_update_tour(self._actor(), data, tour_id=tid)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Tourenplanung", msg)
+        if ok:
+            self.tour_widget.clear_form()
+            self._refresh_all()
+
+    def _on_delete_tour(self, tid: int) -> None:
+        if QMessageBox.question(self, "Tour löschen", "Ausgewählte Tour wirklich löschen?") == QMessageBox.Yes:
+            ok, msg = self.repo.delete_tour(self._actor(), tid)
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Tourenplanung", msg)
+            self._refresh_all()
+
+    def _load_keys_widget(self) -> None:
+        if hasattr(self, "keys_widget"):
+            self.keys_widget.load_keys(self.repo.list_keys())
+
+    def _on_save_key(self, data: Dict[str, Any], kid: Optional[int]) -> None:
+        ok, msg = self.repo.create_or_update_key(self._actor(), data, key_id=kid)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Schlüsselverwaltung", msg)
+        if ok:
+            self.keys_widget.clear_form()
+            self._refresh_all()
+
+    def _on_delete_key(self, kid: int) -> None:
+        if QMessageBox.question(self, "Schlüssel löschen", "Ausgewählten Schlüssel wirklich löschen?") == QMessageBox.Yes:
+            ok, msg = self.repo.delete_key(self._actor(), kid)
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Schlüsselverwaltung", msg)
+            self._refresh_all()
+
+    # --- Tageserfassung & Monatsübersicht ---
     def _build_daily_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -524,6 +597,7 @@ class MainWindow(QMainWindow):
                 self.month_table.setItem(r_idx, c_idx, QTableWidgetItem(txt))
         self.month_table.resizeColumnsToContents()
 
+    # --- Personalstammdaten & Einsatzmatrix ---
     def _build_employees_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -645,6 +719,7 @@ class MainWindow(QMainWindow):
             self.repo.delete_employee(self._actor(), emp_id)
             self._refresh_all()
 
+    # --- Einstellungen: Bereiche bearbeiten/löschen & Standorte ohne Vorgaben ---
     def _build_areas_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -657,34 +732,61 @@ class MainWindow(QMainWindow):
         self.new_dept_edit.setPlaceholderText("Neuer Bereich...")
         btn_d = QPushButton("Bereich hinzufügen")
         btn_d.clicked.connect(self._on_add_dept)
+        btn_d_ren = QPushButton("Bereich umbenennen")
+        btn_d_ren.clicked.connect(self._on_rename_dept)
+        btn_d_del = QPushButton("Bereich löschen")
+        btn_d_del.clicked.connect(self._on_delete_dept)
         row.addWidget(self.new_dept_edit)
         row.addWidget(btn_d)
+        row.addWidget(btn_d_ren)
+        row.addWidget(btn_d_del)
         layout.addLayout(row)
+
+        self.dept_table = QTableWidget(0, 2)
+        self.dept_table.setHorizontalHeaderLabels(["Bereich", "ID"])
+        layout.addWidget(self.dept_table, 1)
 
         row2 = QHBoxLayout()
         self.new_loc_edit = QLineEdit()
-        self.new_loc_edit.setPlaceholderText("Neuer Standort...")
+        self.new_loc_edit.setPlaceholderText("Neuer Standort (optional)...")
         self.new_loc_state = QComboBox()
         self.new_loc_state.addItems(GERMAN_STATES)
-        self.new_loc_state.setCurrentText("Sachsen")
+        self.new_loc_state.setCurrentText("Bundeseinheitlich (Bund)")
         btn_l = QPushButton("Standort hinzufügen")
         btn_l.clicked.connect(self._on_add_loc)
+        btn_l_del = QPushButton("Standort löschen")
+        btn_l_del.clicked.connect(self._on_delete_loc)
         row2.addWidget(self.new_loc_edit)
         row2.addWidget(self.new_loc_state)
         row2.addWidget(btn_l)
+        row2.addWidget(btn_l_del)
         layout.addLayout(row2)
 
-        self.areas_info = QLabel("")
-        layout.addWidget(self.areas_info)
-        layout.addStretch()
+        self.loc_table = QTableWidget(0, 2)
+        self.loc_table.setHorizontalHeaderLabels(["Standort", "Bundesland"])
+        layout.addWidget(self.loc_table, 1)
         return page
 
     def _load_areas_lists(self) -> None:
-        if not hasattr(self, "areas_info"):
+        if not hasattr(self, "dept_table"):
             return
-        depts = ", ".join(self.repo.get_department_names())
-        locs = ", ".join(f"{x['name']} ({x['bundesland']})" for x in self.repo.list_locations())
-        self.areas_info.setText(f"Bereiche: {depts}\nStandorte: {locs}")
+        depts = self.repo.list_departments()
+        self.dept_table.setRowCount(len(depts))
+        for r_idx, d in enumerate(depts):
+            it_n = QTableWidgetItem(str(d.get("name") or ""))
+            it_n.setData(Qt.UserRole, d["id"])
+            self.dept_table.setItem(r_idx, 0, it_n)
+            self.dept_table.setItem(r_idx, 1, QTableWidgetItem(str(d["id"])))
+        self.dept_table.resizeColumnsToContents()
+
+        locs = self.repo.list_locations()
+        self.loc_table.setRowCount(len(locs))
+        for r_idx, l in enumerate(locs):
+            it_l = QTableWidgetItem(str(l.get("name") or ""))
+            it_l.setData(Qt.UserRole, l["id"])
+            self.loc_table.setItem(r_idx, 0, it_l)
+            self.loc_table.setItem(r_idx, 1, QTableWidgetItem(str(l.get("bundesland") or "")))
+        self.loc_table.resizeColumnsToContents()
 
     def _on_add_dept(self) -> None:
         ok, msg = self.repo.create_department(self._actor(), self.new_dept_edit.text())
@@ -694,16 +796,64 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "Bereich", msg)
 
+    def _on_rename_dept(self) -> None:
+        rows = sorted({idx.row() for idx in self.dept_table.selectedIndexes()})
+        if not rows:
+            return
+        it = self.dept_table.item(rows[0], 0)
+        if not it:
+            return
+        dept_id = int(it.data(Qt.UserRole))
+        old_name = it.text()
+        new_name, ok_dlg = QInputDialog.getText(self, "Bereich umbenennen", "Neuer Name:", text=old_name)
+        if ok_dlg and new_name.strip():
+            ok, msg = self.repo.rename_department(self._actor(), dept_id, new_name.strip())
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Bereich", msg)
+            self._load_areas_lists()
+
+    def _on_delete_dept(self) -> None:
+        rows = sorted({idx.row() for idx in self.dept_table.selectedIndexes()})
+        if not rows:
+            return
+        it = self.dept_table.item(rows[0], 0)
+        if not it:
+            return
+        dept_id = int(it.data(Qt.UserRole))
+        if QMessageBox.question(self, "Bereich löschen", f"Bereich '{it.text()}' wirklich löschen?") == QMessageBox.Yes:
+            ok, msg = self.repo.delete_department(self._actor(), dept_id)
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Bereich", msg)
+            self._load_areas_lists()
+
     def _on_add_loc(self) -> None:
         ok, msg = self.repo.create_location(self._actor(), self.new_loc_edit.text(), self.new_loc_state.currentText())
         if ok:
             self.new_loc_edit.clear()
+            self.loc_filter_cb.blockSignals(True)
             self.loc_filter_cb.clear()
             self.loc_filter_cb.addItem("Alle")
             self.loc_filter_cb.addItems(self.repo.get_location_names())
+            self.loc_filter_cb.blockSignals(False)
             self._load_areas_lists()
         else:
             QMessageBox.warning(self, "Standort", msg)
+
+    def _on_delete_loc(self) -> None:
+        rows = sorted({idx.row() for idx in self.loc_table.selectedIndexes()})
+        if not rows:
+            return
+        it = self.loc_table.item(rows[0], 0)
+        if not it:
+            return
+        loc_id = int(it.data(Qt.UserRole))
+        if QMessageBox.question(self, "Standort löschen", f"Standort '{it.text()}' wirklich löschen?") == QMessageBox.Yes:
+            ok, msg = self.repo.delete_location(self._actor(), loc_id)
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Standort", msg)
+            self.loc_filter_cb.blockSignals(True)
+            self.loc_filter_cb.clear()
+            self.loc_filter_cb.addItem("Alle")
+            self.loc_filter_cb.addItems(self.repo.get_location_names())
+            self.loc_filter_cb.blockSignals(False)
+            self._load_areas_lists()
 
     def _build_settings_page(self) -> QWidget:
         page = QWidget()

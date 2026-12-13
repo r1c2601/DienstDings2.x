@@ -96,37 +96,6 @@ def calc_net_minutes(
     return max(0, (e - s) - eff_pause)
 
 
-def split_shift_minutes_across_midnight(work_date: str, kommen: str, gehen: str, pause_min: int) -> List[Tuple[str, int]]:
-    s = _parse_hhmm(kommen)
-    e = _parse_hhmm(gehen)
-    if s is None or e is None:
-        return []
-    if e < s:
-        e += 24 * 60
-    pause = max(0, int(pause_min or 0))
-    if e - s <= 0:
-        return []
-    base_dt = datetime.strptime(work_date, "%Y-%m-%d").date()
-    segments: List[Tuple[str, int]] = []
-    cur = s
-    while cur < e:
-        day_idx = cur // 1440
-        day_end = (day_idx + 1) * 1440
-        seg_end = min(e, day_end)
-        d_str = (base_dt + timedelta(days=day_idx)).strftime("%Y-%m-%d")
-        segments.append((d_str, seg_end - cur))
-        cur = seg_end
-    rem_pause = pause
-    out: List[Tuple[str, int]] = []
-    for d_str, seg_len in segments:
-        ded = min(seg_len, rem_pause)
-        rem_pause -= ded
-        net_seg = max(0, seg_len - ded)
-        if net_seg > 0:
-            out.append((d_str, net_seg))
-    return out
-
-
 def format_minutes_as_hours(minutes: int) -> str:
     mins = max(0, int(minutes or 0))
     return f"{mins // 60:02d}:{mins % 60:02d}"
@@ -179,14 +148,14 @@ class DatabaseRepository:
                 CREATE TABLE IF NOT EXISTS departments (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
-                    location_name TEXT NOT NULL DEFAULT 'Chemnitz',
+                    location_name TEXT NOT NULL DEFAULT '',
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS locations (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
-                    bundesland TEXT NOT NULL DEFAULT 'Sachsen',
+                    bundesland TEXT NOT NULL DEFAULT 'Bundeseinheitlich (Bund)',
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
@@ -207,7 +176,7 @@ class DatabaseRepository:
                     wochenstunden REAL NOT NULL DEFAULT 40.0,
                     abwesenheitsstunden REAL NOT NULL DEFAULT 8.0,
                     default_bereich TEXT NOT NULL,
-                    location_name TEXT NOT NULL DEFAULT 'Chemnitz',
+                    location_name TEXT NOT NULL DEFAULT '',
                     is_active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
@@ -252,9 +221,6 @@ class DatabaseRepository:
             if conn.execute("SELECT COUNT(*) AS cnt FROM departments").fetchone()["cnt"] == 0:
                 for idx, area_name in enumerate(DEFAULT_AREAS, start=1):
                     conn.execute("INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)", (area_name, idx, now))
-            if conn.execute("SELECT COUNT(*) AS cnt FROM locations").fetchone()["cnt"] == 0:
-                for lname, bl, s_ord in [("Chemnitz", "Sachsen", 1), ("Dresden", "Sachsen", 2)]:
-                    conn.execute("INSERT INTO locations (name, bundesland, sort_order, created_at) VALUES (?, ?, ?, ?)", (lname, bl, s_ord, now))
             if conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] == 0:
                 conn.execute(
                     "INSERT INTO users (username, display_name, role, password_hash, is_active, created_at) VALUES (?, ?, 'admin', ?, 1, ?)",
@@ -314,28 +280,6 @@ class DatabaseRepository:
             self._write_audit(conn, actor_username, "SETTING_UPDATE", "app_settings", None, "autopause_rules", json.dumps(cfg, ensure_ascii=False))
         return True, "Autopause-Regeln gespeichert."
 
-    def get_backup_policy(self) -> Dict[str, Any]:
-        with self._connect() as conn:
-            row = conn.execute("SELECT value FROM app_settings WHERE key = 'backup_policy'").fetchone()
-            cfg = dict(DEFAULT_BACKUP_POLICY)
-            if row and row["value"]:
-                try:
-                    loaded = json.loads(row["value"])
-                    if isinstance(loaded, dict):
-                        cfg.update(loaded)
-                except Exception:
-                    pass
-            return cfg
-
-    def save_backup_policy(self, actor_username: str, policy: Dict[str, Any]) -> Tuple[bool, str]:
-        cfg = dict(DEFAULT_BACKUP_POLICY)
-        cfg.update(policy or {})
-        cfg["monthly_keep"] = max(6, min(12, int(cfg.get("monthly_keep", 6) or 6)))
-        with self._connect() as conn:
-            conn.execute("INSERT INTO app_settings (key, value) VALUES ('backup_policy', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (json.dumps(cfg, ensure_ascii=False),))
-            self._write_audit(conn, actor_username, "SETTING_UPDATE", "app_settings", None, "backup_policy", json.dumps(cfg, ensure_ascii=False))
-        return True, "Backup-Aufbewahrung gespeichert."
-
     def run_tiered_background_backup(self, actor_username: str = "system") -> Tuple[bool, str]:
         bdir = get_default_backup_dir()
         os.makedirs(bdir, exist_ok=True)
@@ -384,51 +328,6 @@ class DatabaseRepository:
                 return dict(row)
         return None
 
-    def list_users(self) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute("SELECT id, username, display_name, role, is_active, created_at FROM users ORDER BY id ASC").fetchall()
-            return [dict(r) for r in rows]
-
-    def create_user(self, actor_username: str, username: str, display_name: str, role: str, password: str) -> Tuple[bool, str]:
-        u = (username or "").strip()
-        d = (display_name or "").strip() or u
-        r = role if role in ("operator", "admin") else "operator"
-        if not u or not password:
-            return False, "Benutzername und Passwort sind Pflichtfelder."
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        try:
-            with self._connect() as conn:
-                cur = conn.execute(
-                    "INSERT INTO users (username, display_name, role, password_hash, is_active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
-                    (u, d, r, hash_password(password), now),
-                )
-                self._write_audit(conn, actor_username, "USER_CREATE", "user", cur.lastrowid, u, f"Benutzer '{u}' ({r}) angelegt")
-            return True, f"Benutzer '{u}' angelegt."
-        except sqlite3.IntegrityError:
-            return False, f"Benutzername '{u}' existiert bereits."
-
-    def reset_user_password(self, actor_username: str, user_id: int, new_password: str) -> Tuple[bool, str]:
-        if not new_password:
-            return False, "Neues Passwort darf nicht leer sein."
-        with self._connect() as conn:
-            row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
-            if not row:
-                return False, "Benutzer nicht gefunden."
-            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_password), user_id))
-            self._write_audit(conn, actor_username, "USER_PW_RESET", "user", user_id, row["username"], "Passwort zurückgesetzt")
-        return True, f"Passwort für '{row['username']}' aktualisiert."
-
-    def delete_user(self, actor_username: str, user_id: int) -> Tuple[bool, str]:
-        with self._connect() as conn:
-            row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
-            if not row:
-                return False, "Benutzer nicht gefunden."
-            if row["username"].lower() == "admin":
-                return False, "Das Standard-Admin-Konto kann nicht gelöscht werden."
-            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-            self._write_audit(conn, actor_username, "USER_DELETE", "user", user_id, row["username"], "Benutzer gelöscht")
-        return True, f"Benutzer '{row['username']}' gelöscht."
-
     def list_locations(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM locations ORDER BY sort_order ASC, name ASC").fetchall()
@@ -442,14 +341,14 @@ class DatabaseRepository:
             row = conn.execute("SELECT bundesland FROM locations WHERE name = ? LIMIT 1", ((location_name or "").strip(),)).fetchone()
             return (row["bundesland"] if row else "") or "Bundeseinheitlich (Bund)"
 
-    def create_location(self, actor_username: str, name: str, bundesland: str = "Sachsen") -> Tuple[bool, str]:
+    def create_location(self, actor_username: str, name: str, bundesland: str = "Bundeseinheitlich (Bund)") -> Tuple[bool, str]:
         clean = (name or "").strip()
         if not clean:
             return False, "Standortname darf nicht leer sein."
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         try:
             with self._connect() as conn:
-                cur = conn.execute("INSERT INTO locations (name, bundesland, sort_order, created_at) VALUES (?, ?, 99, ?)", (clean, (bundesland or "Sachsen").strip(), now))
+                cur = conn.execute("INSERT INTO locations (name, bundesland, sort_order, created_at) VALUES (?, ?, 99, ?)", (clean, (bundesland or "Bundeseinheitlich (Bund)").strip(), now))
                 self._write_audit(conn, actor_username, "LOC_CREATE", "location", cur.lastrowid, clean, f"Standort '{clean}' ({bundesland}) angelegt")
             return True, f"Standort '{clean}' angelegt."
         except sqlite3.IntegrityError:
@@ -473,18 +372,36 @@ class DatabaseRepository:
         names = [r["name"] for r in self.list_departments()]
         return names if names else list(DEFAULT_AREAS)
 
-    def create_department(self, actor_username: str, name: str, location_name: str = "Chemnitz") -> Tuple[bool, str]:
+    def create_department(self, actor_username: str, name: str, location_name: str = "") -> Tuple[bool, str]:
         clean = (name or "").strip()
         if not clean:
             return False, "Bereichsname darf nicht leer sein."
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         try:
             with self._connect() as conn:
-                cur = conn.execute("INSERT INTO departments (name, location_name, sort_order, created_at) VALUES (?, ?, 99, ?)", (clean, (location_name or "Chemnitz").strip(), now))
+                cur = conn.execute("INSERT INTO departments (name, location_name, sort_order, created_at) VALUES (?, ?, 99, ?)", (clean, (location_name or "").strip(), now))
                 self._write_audit(conn, actor_username, "DEPT_CREATE", "department", cur.lastrowid, clean, f"Bereich '{clean}' angelegt")
             return True, f"Bereich '{clean}' angelegt."
         except sqlite3.IntegrityError:
             return False, f"Bereich '{clean}' existiert bereits."
+
+    def rename_department(self, actor_username: str, dept_id: int, new_name: str) -> Tuple[bool, str]:
+        clean = (new_name or "").strip()
+        if not clean:
+            return False, "Neuer Bereichsname darf nicht leer sein."
+        with self._connect() as conn:
+            row = conn.execute("SELECT name FROM departments WHERE id = ?", (dept_id,)).fetchone()
+            if not row:
+                return False, "Bereich nicht gefunden."
+            old_name = row["name"]
+            try:
+                conn.execute("UPDATE departments SET name = ? WHERE id = ?", (clean, dept_id))
+                conn.execute("UPDATE employees SET default_bereich = ? WHERE default_bereich = ?", (clean, old_name))
+                conn.execute("UPDATE time_entries SET bereich = ? WHERE bereich = ?", (clean, old_name))
+                self._write_audit(conn, actor_username, "DEPT_RENAME", "department", dept_id, clean, f"'{old_name}' -> '{clean}'")
+                return True, f"Bereich '{old_name}' in '{clean}' umbenannt."
+            except sqlite3.IntegrityError:
+                return False, f"Bereich '{clean}' existiert bereits."
 
     def delete_department(self, actor_username: str, dept_id: int) -> Tuple[bool, str]:
         with self._connect() as conn:
@@ -533,7 +450,7 @@ class DatabaseRepository:
                     float(data.get("wochenstunden", 40.0) or 40.0),
                     float(data.get("abwesenheitsstunden", 8.0) or 8.0),
                     (data.get("default_bereich") or "Bereich 1").strip(),
-                    (data.get("location_name") or "Chemnitz").strip(),
+                    (data.get("location_name") or "").strip(),
                     int(data.get("is_active", 1)),
                     now,
                 ),
@@ -646,6 +563,259 @@ class DatabaseRepository:
             self._write_audit(conn, actor_username, "EMP_UPDATE", "employee_availability", employee_id, lbl, "Einsatzmatrix aktualisiert")
         return True, "Einsatzmatrix gespeichert."
 
+    # --- Fahrzeuge (Fuhrparkverwaltung) ---
+    def list_vehicles(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vehicles'").fetchone() is not None
+            if not has_tbl:
+                return []
+            rows = conn.execute("SELECT * FROM vehicles ORDER BY license_plate ASC, id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def create_or_update_vehicle(self, actor_username: str, data: Dict[str, Any], vehicle_id: Optional[int] = None) -> Tuple[bool, str]:
+        plate = (data.get("license_plate") or "").strip().upper()
+        if not plate:
+            return False, "Kennzeichen ist ein Pflichtfeld."
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        w_cls = (data.get("weight_class") or "").strip()
+        zgg_kg = int(data.get("zgg_kg", 3500) or 3500)
+        seats = int(data.get("seats", 3) or 3)
+        req_lic = (data.get("required_license") or "B").strip()
+        def_fuel = (data.get("default_fuel_type") or "diesel").strip()
+        status = (data.get("status") or "einsatzbereit").strip()
+        odo_km = int(data.get("odometer_km", 0) or 0)
+
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vehicles'").fetchone() is not None
+            if not has_tbl:
+                return False, "Fahrzeugtabelle noch nicht initialisiert."
+            if vehicle_id:
+                conn.execute(
+                    """
+                    UPDATE vehicles SET license_plate = ?, weight_class = ?, zgg_kg = ?, seats = ?,
+                        required_license = ?, default_fuel_type = ?, status = ?, odometer_km = ?, odometer_updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (plate, w_cls, zgg_kg, seats, req_lic, def_fuel, status, odo_km, now, vehicle_id),
+                )
+                self._write_audit(conn, actor_username, "VEHICLE_UPDATE", "vehicle", vehicle_id, plate, f"Fahrzeug {plate} aktualisiert ({odo_km} km)")
+                return True, f"Fahrzeug '{plate}' aktualisiert."
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO vehicles (
+                        license_plate, weight_class, zgg_kg, seats, required_license,
+                        default_fuel_type, status, odometer_km, odometer_updated_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (plate, w_cls, zgg_kg, seats, req_lic, def_fuel, status, odo_km, now, now),
+                )
+                self._write_audit(conn, actor_username, "VEHICLE_CREATE", "vehicle", cur.lastrowid, plate, f"Fahrzeug {plate} angelegt ({odo_km} km)")
+                return True, f"Fahrzeug '{plate}' angelegt."
+            except sqlite3.IntegrityError:
+                return False, f"Kennzeichen '{plate}' existiert bereits."
+
+    def delete_vehicle(self, actor_username: str, vehicle_id: int) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT license_plate FROM vehicles WHERE id = ?", (vehicle_id,)).fetchone()
+            if not row:
+                return False, "Fahrzeug nicht gefunden."
+            conn.execute("DELETE FROM vehicles WHERE id = ?", (vehicle_id,))
+            self._write_audit(conn, actor_username, "VEHICLE_DELETE", "vehicle", vehicle_id, row["license_plate"], "Fahrzeug gelöscht")
+        return True, f"Fahrzeug '{row['license_plate']}' gelöscht."
+
+    def record_vehicle_expense(self, actor_username: str, data: Dict[str, Any]) -> Tuple[bool, str]:
+        veh_id = data.get("vehicle_id")
+        if not veh_id:
+            return False, "Bitte zuerst ein Fahrzeug auswählen oder anlegen."
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        odo_km = int(data.get("odometer_km", 0) or 0)
+        cc_code = (data.get("cost_center_code") or "").strip()
+        cc_label = (data.get("cost_center_label") or "").strip()
+        is_ext = 1 if data.get("is_external_cost_center") else 0
+        fuel_type = (data.get("fuel_type") or "diesel").strip()
+        qty = float(data.get("quantity", 0.0) or 0.0)
+        unit = (data.get("quantity_unit") or "L").strip()
+        total_price = float(data.get("total_price", 0.0) or 0.0)
+        adblue_qty = float(data.get("adblue_qty", 0.0) or 0.0)
+        adblue_price = float(data.get("adblue_price", 0.0) or 0.0)
+        notes = (data.get("notes") or "").strip()
+
+        with self._connect() as conn:
+            veh = conn.execute("SELECT license_plate FROM vehicles WHERE id = ?", (veh_id,)).fetchone()
+            if not veh:
+                return False, "Fahrzeug nicht gefunden."
+            cur = conn.execute(
+                """
+                INSERT INTO vehicle_expenses (
+                    vehicle_id, occurred_at, odometer_km, receipt_no, cost_center_code,
+                    cost_center_label, is_external_cost_center, notes, created_by
+                ) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?)
+                """,
+                (veh_id, now, odo_km, cc_code, cc_label, is_ext, notes, actor_username),
+            )
+            exp_id = cur.lastrowid
+            if qty > 0 or total_price > 0:
+                unit_p = (total_price / qty) if qty > 0 else 0.0
+                conn.execute(
+                    """
+                    INSERT INTO vehicle_expense_items (
+                        expense_id, category, fuel_type, quantity, quantity_unit, unit_price, total_price
+                    ) VALUES (?, 'kraftstoff', ?, ?, ?, ?, ?)
+                    """,
+                    (exp_id, fuel_type, qty, unit, unit_p, total_price),
+                )
+            if adblue_qty > 0 or adblue_price > 0:
+                ab_unit_p = (adblue_price / adblue_qty) if adblue_qty > 0 else 0.0
+                conn.execute(
+                    """
+                    INSERT INTO vehicle_expense_items (
+                        expense_id, category, fuel_type, quantity, quantity_unit, unit_price, total_price
+                    ) VALUES (?, 'adblue', 'adblue', ?, 'L', ?, ?)
+                    """,
+                    (exp_id, adblue_qty, ab_unit_p, adblue_price),
+                )
+            if odo_km > 0:
+                conn.execute(
+                    """
+                    INSERT INTO vehicle_odometer_logs (
+                        vehicle_id, recorded_at, odometer_km, source, created_by
+                    ) VALUES (?, ?, ?, 'tankung', ?)
+                    """,
+                    (veh_id, now, odo_km, actor_username),
+                )
+                conn.execute(
+                    "UPDATE vehicles SET odometer_km = ?, odometer_updated_at = ? WHERE id = ?",
+                    (odo_km, now, veh_id),
+                )
+            self._write_audit(
+                conn, actor_username, "FLEET_EXPENSE_ADD", "vehicle_expense", exp_id,
+                veh["license_plate"], f"Beleg #{exp_id}: {qty:.2f} {unit} ({total_price:.2f} EUR), AdBlue {adblue_qty:.2f} L",
+            )
+        return True, f"Beleg für {veh['license_plate']} übernommen."
+
+    def list_vehicle_expenses(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vehicle_expenses'").fetchone() is not None
+            if not has_tbl:
+                return []
+            rows = conn.execute(
+                """
+                SELECT ve.*, v.license_plate,
+                    (SELECT COALESCE(SUM(quantity), 0) FROM vehicle_expense_items vei WHERE vei.expense_id = ve.id AND vei.category != 'adblue') AS fuel_qty,
+                    (SELECT COALESCE(MAX(quantity_unit), 'L') FROM vehicle_expense_items vei WHERE vei.expense_id = ve.id AND vei.category != 'adblue') AS fuel_unit,
+                    (SELECT COALESCE(SUM(total_price), 0) FROM vehicle_expense_items vei WHERE vei.expense_id = ve.id AND vei.category != 'adblue') AS fuel_price,
+                    (SELECT COALESCE(SUM(quantity), 0) FROM vehicle_expense_items vei WHERE vei.expense_id = ve.id AND vei.category = 'adblue') AS adblue_qty,
+                    (SELECT COALESCE(SUM(total_price), 0) FROM vehicle_expense_items vei WHERE vei.expense_id = ve.id AND vei.category = 'adblue') AS adblue_price
+                FROM vehicle_expenses ve
+                LEFT JOIN vehicles v ON v.id = ve.vehicle_id
+                ORDER BY ve.id DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Schlüsselverwaltung (assets) ---
+    def list_keys(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assets'").fetchone() is not None
+            if not has_tbl:
+                return []
+            rows = conn.execute("SELECT * FROM assets WHERE kind = 'key' ORDER BY name ASC, id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def create_or_update_key(self, actor_username: str, data: Dict[str, Any], key_id: Optional[int] = None) -> Tuple[bool, str]:
+        code = (data.get("serial_number") or "").strip()
+        name = (data.get("name") or "").strip()
+        if not name and not code:
+            return False, "Bitte Bezeichnung oder Schlüsselkennung angeben."
+        label = name or code
+        status = (data.get("status") or "verfügbar").strip()
+        notes = (data.get("notes") or "").strip()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assets'").fetchone() is not None
+            if not has_tbl:
+                return False, "Asset-/Schlüsseltabelle noch nicht initialisiert."
+            if key_id:
+                conn.execute(
+                    "UPDATE assets SET name = ?, serial_number = ?, status = ?, notes = ? WHERE id = ?",
+                    (label, code, status, notes, key_id),
+                )
+                self._write_audit(conn, actor_username, "KEY_UPDATE", "asset", key_id, label, f"Schlüssel aktualisiert ({status})")
+                return True, f"Schlüssel '{label}' aktualisiert."
+            cur = conn.execute(
+                "INSERT INTO assets (kind, name, category, status, serial_number, notes, is_active, created_at) VALUES ('key', ?, 'Schlüssel', ?, ?, ?, 1, ?)",
+                (label, status, code, notes, now),
+            )
+            self._write_audit(conn, actor_username, "KEY_CREATE", "asset", cur.lastrowid, label, f"Schlüssel angelegt ({status})")
+            return True, f"Schlüssel '{label}' angelegt."
+
+    def delete_key(self, actor_username: str, key_id: int) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT name FROM assets WHERE id = ?", (key_id,)).fetchone()
+            if not row:
+                return False, "Schlüssel nicht gefunden."
+            conn.execute("DELETE FROM assets WHERE id = ?", (key_id,))
+            self._write_audit(conn, actor_username, "KEY_DELETE", "asset", key_id, row["name"], "Schlüssel gelöscht")
+        return True, f"Schlüssel '{row['name']}' gelöscht."
+
+    # --- Tourenplanung (tour_templates) ---
+    def list_tours(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tour_templates'").fetchone() is not None
+            if not has_tbl:
+                return []
+            rows = conn.execute("SELECT * FROM tour_templates ORDER BY code ASC, name ASC, id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def create_or_update_tour(self, actor_username: str, data: Dict[str, Any], tour_id: Optional[int] = None) -> Tuple[bool, str]:
+        name = (data.get("name") or "").strip()
+        if not name:
+            return False, "Bitte einen Tourennamen angeben."
+        code = (data.get("code") or name[:8]).strip()
+        band = (data.get("shift_band") or "F").strip()
+        p_start = (data.get("planned_start") or "06:00").strip()
+        p_end = (data.get("planned_end") or "14:00").strip()
+        buf_min = int(data.get("post_tour_buffer_min", 0) or 0)
+        req_crew = int(data.get("required_crew", 2) or 2)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tour_templates'").fetchone() is not None
+            if not has_tbl:
+                return False, "Tourentabelle noch nicht initialisiert."
+            if tour_id:
+                conn.execute(
+                    """
+                    UPDATE tour_templates SET code = ?, name = ?, shift_band = ?, planned_start = ?,
+                        planned_end = ?, post_tour_buffer_min = ?, required_crew = ?
+                    WHERE id = ?
+                    """,
+                    (code, name, band, p_start, p_end, buf_min, req_crew, tour_id),
+                )
+                self._write_audit(conn, actor_username, "TOUR_UPDATE", "tour_template", tour_id, name, f"Tour {name} aktualisiert")
+                return True, f"Tour '{name}' aktualisiert."
+            cur = conn.execute(
+                """
+                INSERT INTO tour_templates (
+                    code, name, shift_band, planned_start, planned_end,
+                    post_tour_buffer_min, required_crew, is_active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (code, name, band, p_start, p_end, buf_min, req_crew, now),
+            )
+            self._write_audit(conn, actor_username, "TOUR_CREATE", "tour_template", cur.lastrowid, name, f"Tour {name} ({band}, {p_start}-{p_end}) angelegt")
+            return True, f"Tour '{name}' angelegt."
+
+    def delete_tour(self, actor_username: str, tour_id: int) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT name FROM tour_templates WHERE id = ?", (tour_id,)).fetchone()
+            if not row:
+                return False, "Tour nicht gefunden."
+            conn.execute("DELETE FROM tour_templates WHERE id = ?", (tour_id,))
+            self._write_audit(conn, actor_username, "TOUR_DELETE", "tour_template", tour_id, row["name"], "Tour gelöscht")
+        return True, f"Tour '{row['name']}' gelöscht."
+
+    # --- Zeiterfassung & CSV-Export ---
     def scan_clock_toggle(self, pos_nr: str, work_date: Optional[str] = None) -> Tuple[str, str]:
         emp = self.find_employee_by_pos_nr(pos_nr)
         if not emp:
@@ -950,17 +1120,3 @@ class DatabaseRepository:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
             return [dict(r) for r in rows]
-
-    def get_database_stats(self) -> Dict[str, Any]:
-        with self._connect() as conn:
-            emp_cnt = conn.execute("SELECT COUNT(*) FROM employees").fetchone()[0]
-            ent_cnt = conn.execute("SELECT COUNT(*) FROM time_entries").fetchone()[0]
-            aud_cnt = conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
-        size_kb = os.path.getsize(self.db_path) / 1024.0 if os.path.exists(self.db_path) else 0.0
-        return {
-            "db_path": self.db_path,
-            "size_kb": size_kb,
-            "employees": emp_cnt,
-            "entries": ent_cnt,
-            "audit_logs": aud_cnt,
-        }

@@ -81,29 +81,14 @@ AVAILABLE_EXPORT_COLUMNS = [
     ("fixed_empty", "Fester Wert / Leer"),
 ]
 
-AVAILABLE_FLEET_EXPORT_COLUMNS = [
-    ("branch_name", "Einsatz-NL"),
-    ("owner_tenant_label", "Eigentümer-/Verleih-Mandant"),
-    ("cost_center_code", "Kostenstelle (Code)"),
-    ("cost_center_label", "Kostenstelle (Bezeichnung)"),
-    ("is_external_cost_center", "Fremd-KSt"),
-    ("paying_branch_name", "Zahlende NL"),
-    ("license_plate", "Kennzeichen"),
-    ("odometer_km", "KM-Stand"),
-    ("category", "Kategorie"),
-    ("fuel_type", "Treibstoffart"),
-    ("quantity", "Menge"),
-    ("quantity_unit", "Einheit"),
-    ("unit_price", "Stückpreis"),
-    ("total_price", "Gesamtpreis"),
-    ("is_voided", "Storniert"),
-    ("fixed_empty", "Fester Wert / Leer"),
-]
-
 DEFAULT_EXPORT_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "Standard (Semikolon)": {
+        "mode": "entries",
         "delimiter": ";",
         "include_header": True,
+        "date_format": "DD.MM.YYYY",
+        "time_format": "HH:MM",
+        "fixed_value": "",
         "columns": [
             "pos_nr",
             "nachname",
@@ -113,13 +98,17 @@ DEFAULT_EXPORT_TEMPLATES: Dict[str, Dict[str, Any]] = {
             "kommen",
             "gehen",
             "pause_min",
-            "net_hours_dec",
+            "net_hhmm",
             "note",
         ],
     },
     "Disponic": {
+        "mode": "entries",
         "delimiter": ";",
         "include_header": True,
+        "date_format": "DD.MM.YYYY",
+        "time_format": "HH:MM",
+        "fixed_value": "",
         "columns": [
             "pos_nr",
             "work_date",
@@ -341,67 +330,14 @@ AUDIT_ACTION_LABELS = {
     "FLEET_EXPENSE_VOID": "Fuhrparkbeleg storniert/korrigiert",
     "FLEET_ODO_VOID": "KM-Eintrag storniert/korrigiert",
     "FEED_TOKEN_ROTATE": "Fahrer-Feed-Token rotiert",
+    "KEY_CREATE": "Schlüssel angelegt",
+    "KEY_UPDATE": "Schlüssel geändert",
+    "KEY_DELETE": "Schlüssel gelöscht",
+    "TOUR_CREATE": "Tour angelegt",
+    "TOUR_UPDATE": "Tour geändert",
+    "TOUR_DELETE": "Tour gelöscht",
+    "VEHICLE_CREATE": "Fahrzeug angelegt",
+    "VEHICLE_UPDATE": "Fahrzeug geändert",
+    "VEHICLE_DELETE": "Fahrzeug gelöscht",
+    "FLEET_EXPENSE_ADD": "Tank-/Kostenbeleg erfasst",
 }
-
-DEFAULT_DB_BACKEND_CONFIG: Dict[str, Any] = {
-    "backend": "sqlite",
-    "host": "localhost",
-    "port": 5432,
-    "dbname": "zeiterfassung",
-    "user": "postgres",
-    "password": "",
-    "sslmode": "prefer",
-}
-
-
-def load_db_backend_config() -> Dict[str, Any]:
-    load_dotenv_portable()
-    cfg = load_path_config()
-    out = dict(DEFAULT_DB_BACKEND_CONFIG)
-    pg = cfg.get("postgres")
-    if isinstance(pg, dict):
-        out.update(pg)
-    if cfg.get("backend") in ("sqlite", "postgres"):
-        out["backend"] = cfg["backend"]
-    if os.environ.get("STEMPELDINGS_DB_BACKEND") in ("sqlite", "postgres"):
-        out["backend"] = os.environ["STEMPELDINGS_DB_BACKEND"]
-    if os.environ.get("STEMPELDINGS_PG_HOST"):
-        out["host"] = os.environ["STEMPELDINGS_PG_HOST"]
-    if os.environ.get("STEMPELDINGS_PG_PORT"):
-        try:
-            out["port"] = int(os.environ["STEMPELDINGS_PG_PORT"])
-        except ValueError:
-            pass
-    if os.environ.get("STEMPELDINGS_PG_DB"):
-        out["dbname"] = os.environ["STEMPELDINGS_PG_DB"]
-    if os.environ.get("STEMPELDINGS_PG_USER"):
-        out["user"] = os.environ["STEMPELDINGS_PG_USER"]
-    if os.environ.get("STEMPELDINGS_PG_PASSWORD"):
-        out["password"] = os.environ["STEMPELDINGS_PG_PASSWORD"]
-    return out
-
-
-def save_db_backend_config(backend_cfg: Dict[str, Any]) -> str:
-    cfg_path = get_path_config_file()
-    current: Dict[str, Any] = {
-        "data_dir": get_default_data_dir(),
-        "db_filename": "zeiterfassung.db",
-    }
-    if os.path.exists(cfg_path):
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                current.update(loaded)
-        except Exception:
-            pass
-    merged = dict(DEFAULT_DB_BACKEND_CONFIG)
-    merged.update(backend_cfg or {})
-    current["backend"] = merged.get("backend", "sqlite")
-    safe_pg = dict(merged)
-    if os.environ.get("STEMPELDINGS_PG_PASSWORD"):
-        safe_pg["password"] = ""
-    current["postgres"] = safe_pg
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump(current, f, ensure_ascii=False, indent=2)
-    return cfg_path

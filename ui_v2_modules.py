@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -21,28 +22,80 @@ from config import ABWESENHEITS_TYPEN, FUEL_TYPES_CONFIG
 
 
 class FleetManagerWidget(QWidget):
-    """Reiner Fuhrparkbereich: Fahrzeuge, KM-Stand, Kostenstellen sowie Kraftstoff / AdBlue."""
+    """Fuhrparkverwaltung: Fahrzeuge anlegen/pflegen + Tank-/Kostenbelege (inkl. AdBlue) übernehmen."""
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        on_save_vehicle_cb: Optional[Callable[[Dict[str, Any], Optional[int]], None]] = None,
+        on_delete_vehicle_cb: Optional[Callable[[int], None]] = None,
+        on_save_expense_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+        parent=None,
+    ):
         super().__init__(parent)
+        self._on_save_vehicle_cb = on_save_vehicle_cb
+        self._on_delete_vehicle_cb = on_delete_vehicle_cb
+        self._on_save_expense_cb = on_save_expense_cb
+        self._vehicles: List[Dict[str, Any]] = []
+        self._editing_vehicle_id: Optional[int] = None
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
 
         title = QLabel("Fuhrparkverwaltung")
         title.setStyleSheet("font-size: 20px; font-weight: 700;")
         layout.addWidget(title)
 
-        form = QFormLayout()
+        top_boxes = QHBoxLayout()
+
+        # Box 1: Fahrzeug anlegen / bearbeiten
+        veh_box = QGroupBox("Fahrzeug anlegen / Stammdaten")
+        veh_form = QFormLayout(veh_box)
         self.plate_edit = QLineEdit()
         self.plate_edit.setPlaceholderText("z. B. C-SD 204")
+        self.wclass_edit = QLineEdit()
+        self.wclass_edit.setPlaceholderText("z. B. <=3,5t / >3,5t")
+        self.zgg_spin = QSpinBox()
+        self.zgg_spin.setRange(500, 44000)
+        self.zgg_spin.setSingleStep(100)
+        self.zgg_spin.setSuffix(" kg")
+        self.zgg_spin.setValue(3500)
+        self.odo_spin = QSpinBox()
+        self.odo_spin.setRange(0, 2_500_000)
+        self.odo_spin.setSuffix(" km")
+        self.status_cb = QComboBox()
+        self.status_cb.addItems(["einsatzbereit", "Werkstatt / Wartung", "Leihfahrzeug", "gesperrt"])
 
-        self.odometer_spin = QSpinBox()
-        self.odometer_spin.setRange(0, 2_000_000)
-        self.odometer_spin.setSuffix(" km")
+        veh_form.addRow("Kennzeichen*:", self.plate_edit)
+        veh_form.addRow("Gewichtsklasse:", self.wclass_edit)
+        veh_form.addRow("zGG:", self.zgg_spin)
+        veh_form.addRow("Aktueller KM-Stand:", self.odo_spin)
+        veh_form.addRow("Status:", self.status_cb)
 
-        self.cost_center_edit = QLineEdit()
-        self.cost_center_edit.setPlaceholderText("Kostenstelle (intern / extern)")
+        veh_btns = QHBoxLayout()
+        self.btn_save_veh = QPushButton("Fahrzeug speichern")
+        self.btn_save_veh.clicked.connect(self._emit_save_vehicle)
+        self.btn_clear_veh = QPushButton("Neu / Leeren")
+        self.btn_clear_veh.clicked.connect(self.clear_vehicle_form)
+        self.btn_del_veh = QPushButton("Fahrzeug löschen")
+        self.btn_del_veh.clicked.connect(self._emit_delete_vehicle)
+        veh_btns.addWidget(self.btn_save_veh)
+        veh_btns.addWidget(self.btn_clear_veh)
+        veh_btns.addWidget(self.btn_del_veh)
+        veh_form.addRow(veh_btns)
+
+        # Box 2: Tank- & Kostenbeleg erfassen + übernehmen
+        exp_box = QGroupBox("Tank- / Lade- & AdBlue-Beleg erfassen")
+        exp_form = QFormLayout(exp_box)
+        self.exp_vehicle_cb = QComboBox()
+        self.exp_odo_spin = QSpinBox()
+        self.exp_odo_spin.setRange(0, 2_500_000)
+        self.exp_odo_spin.setSuffix(" km")
+        self.cc_code_edit = QLineEdit()
+        self.cc_code_edit.setPlaceholderText("Kostenstellen-Nr.")
+        self.cc_label_edit = QLineEdit()
+        self.cc_label_edit.setPlaceholderText("Kostenstellen-Bezeichnung")
+        self.ext_cc_chk = QCheckBox("Fremd-Kostenstelle")
 
         self.fuel_cb = QComboBox()
         for key, spec in FUEL_TYPES_CONFIG.items():
@@ -52,7 +105,6 @@ class FleetManagerWidget(QWidget):
         self.qty_spin = QDoubleSpinBox()
         self.qty_spin.setRange(0.0, 5000.0)
         self.qty_spin.setDecimals(2)
-
         self.unit_cb = QComboBox()
         self.price_spin = QDoubleSpinBox()
         self.price_spin.setRange(0.0, 50000.0)
@@ -63,28 +115,50 @@ class FleetManagerWidget(QWidget):
         self.adblue_qty.setRange(0.0, 500.0)
         self.adblue_qty.setDecimals(2)
         self.adblue_qty.setSuffix(" L")
-
         self.adblue_price = QDoubleSpinBox()
         self.adblue_price.setRange(0.0, 5000.0)
         self.adblue_price.setDecimals(2)
         self.adblue_price.setSuffix(" EUR")
 
-        form.addRow("Kennzeichen:", self.plate_edit)
-        form.addRow("KM-Stand:", self.odometer_spin)
-        form.addRow("Kostenstelle:", self.cost_center_edit)
-        form.addRow("Treibstoff-/Energieart:", self.fuel_cb)
-        form.addRow("Menge:", self.qty_spin)
-        form.addRow("Einheit:", self.unit_cb)
-        form.addRow("Gesamtpreis Kraftstoff/Strom:", self.price_spin)
-        form.addRow("AdBlue-Menge (eigene Zeile):", self.adblue_qty)
-        form.addRow("AdBlue-Gesamtpreis:", self.adblue_price)
-        layout.addLayout(form)
+        exp_form.addRow("Fahrzeug:", self.exp_vehicle_cb)
+        exp_form.addRow("KM-Stand bei Beleg:", self.exp_odo_spin)
+        exp_form.addRow("Kostenstelle:", self.cc_code_edit)
+        exp_form.addRow("KSt-Bezeichnung:", self.cc_label_edit)
+        exp_form.addRow("", self.ext_cc_chk)
+        exp_form.addRow("Treibstoff / Energie:", self.fuel_cb)
+        exp_form.addRow("Menge / Einheit:", self._qty_unit_row())
+        exp_form.addRow("Betrag Kraftstoff/Strom:", self.price_spin)
+        exp_form.addRow("AdBlue-Menge:", self.adblue_qty)
+        exp_form.addRow("AdBlue-Betrag:", self.adblue_price)
 
-        self.fleet_table = QTableWidget(0, 6)
-        self.fleet_table.setHorizontalHeaderLabels(["Kennzeichen", "KM-Stand", "Kostenstelle", "Treibstoff/Energie", "Menge", "AdBlue"])
-        layout.addWidget(self.fleet_table, 1)
+        self.btn_take_expense = QPushButton("Belegdaten übernehmen")
+        self.btn_take_expense.clicked.connect(self._emit_save_expense)
+        exp_form.addRow(self.btn_take_expense)
+
+        top_boxes.addWidget(veh_box, 1)
+        top_boxes.addWidget(exp_box, 1)
+        layout.addLayout(top_boxes)
+
+        layout.addWidget(QLabel("Fahrzeugbestand (Doppelklick zum Bearbeiten):"))
+        self.vehicles_table = QTableWidget(0, 6)
+        self.vehicles_table.setHorizontalHeaderLabels(["Kennzeichen", "Gewichtsklasse", "zGG", "KM-Stand", "Status", "Kraftstoff"])
+        self.vehicles_table.cellDoubleClicked.connect(self._on_vehicle_row_double_click)
+        layout.addWidget(self.vehicles_table, 1)
+
+        layout.addWidget(QLabel("Erfasste Tank- / Kostenbelege:"))
+        self.expenses_table = QTableWidget(0, 6)
+        self.expenses_table.setHorizontalHeaderLabels(["Beleg", "Fahrzeug", "KM-Stand", "Kraftstoff / Menge", "Betrag", "AdBlue"])
+        layout.addWidget(self.expenses_table, 1)
 
         self._on_fuel_changed()
+
+    def _qty_unit_row(self) -> QWidget:
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(self.qty_spin, 1)
+        h.addWidget(self.unit_cb)
+        return w
 
     def _on_fuel_changed(self) -> None:
         key = self.fuel_cb.currentData() or "diesel"
@@ -93,29 +167,172 @@ class FleetManagerWidget(QWidget):
         self.unit_cb.addItems(spec["units"])
         self.unit_cb.setCurrentText(spec["default_unit"])
 
+    def clear_vehicle_form(self) -> None:
+        self._editing_vehicle_id = None
+        self.plate_edit.clear()
+        self.wclass_edit.clear()
+        self.zgg_spin.setValue(3500)
+        self.odo_spin.setValue(0)
+        self.status_cb.setCurrentIndex(0)
+        self.btn_save_veh.setText("Fahrzeug speichern")
+
+    def load_data(self, vehicles: List[Dict[str, Any]], expenses: List[Dict[str, Any]]) -> None:
+        self._vehicles = list(vehicles or [])
+        cur_veh_id = self.exp_vehicle_cb.currentData()
+        self.exp_vehicle_cb.clear()
+        self.vehicles_table.setRowCount(len(self._vehicles))
+        for r_idx, v in enumerate(self._vehicles):
+            self.exp_vehicle_cb.addItem(f"{v.get('license_plate')} ({int(v.get('odometer_km') or 0)} km)", v["id"])
+            vals = [
+                str(v.get("license_plate") or ""),
+                str(v.get("weight_class") or ""),
+                f"{int(v.get('zgg_kg') or 0)} kg",
+                f"{int(v.get('odometer_km') or 0)} km",
+                str(v.get("status") or ""),
+                str(v.get("default_fuel_type") or ""),
+            ]
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                it.setData(Qt.UserRole, v["id"])
+                self.vehicles_table.setItem(r_idx, c_idx, it)
+        if cur_veh_id is not None:
+            idx = self.exp_vehicle_cb.findData(cur_veh_id)
+            if idx >= 0:
+                self.exp_vehicle_cb.setCurrentIndex(idx)
+        self.vehicles_table.resizeColumnsToContents()
+
+        exps = list(expenses or [])
+        self.expenses_table.setRowCount(len(exps))
+        for r_idx, ex in enumerate(exps):
+            vals = [
+                f"#{ex.get('id')} ({ex.get('occurred_at') or ''})",
+                str(ex.get("license_plate") or ""),
+                f"{int(ex.get('odometer_km') or 0)} km",
+                f"{float(ex.get('fuel_qty') or 0.0):.2f} {ex.get('fuel_unit') or 'L'}",
+                f"{float(ex.get('fuel_price') or 0.0):.2f} EUR",
+                f"{float(ex.get('adblue_qty') or 0.0):.2f} L / {float(ex.get('adblue_price') or 0.0):.2f} EUR",
+            ]
+            for c_idx, txt in enumerate(vals):
+                self.expenses_table.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+        self.expenses_table.resizeColumnsToContents()
+
+    def _on_vehicle_row_double_click(self, row: int, col: int) -> None:
+        if 0 <= row < len(self._vehicles):
+            v = self._vehicles[row]
+            self._editing_vehicle_id = int(v["id"])
+            self.plate_edit.setText(str(v.get("license_plate") or ""))
+            self.wclass_edit.setText(str(v.get("weight_class") or ""))
+            self.zgg_spin.setValue(int(v.get("zgg_kg") or 3500))
+            self.odo_spin.setValue(int(v.get("odometer_km") or 0))
+            self.status_cb.setCurrentText(str(v.get("status") or "einsatzbereit"))
+            self.btn_save_veh.setText("Fahrzeug aktualisieren")
+
+    def _emit_save_vehicle(self) -> None:
+        if not self._on_save_vehicle_cb:
+            return
+        self._on_save_vehicle_cb(
+            {
+                "license_plate": self.plate_edit.text().strip(),
+                "weight_class": self.wclass_edit.text().strip(),
+                "zgg_kg": self.zgg_spin.value(),
+                "odometer_km": self.odo_spin.value(),
+                "status": self.status_cb.currentText(),
+                "default_fuel_type": self.fuel_cb.currentData() or "diesel",
+            },
+            self._editing_vehicle_id,
+        )
+
+    def _emit_delete_vehicle(self) -> None:
+        if not self._on_delete_vehicle_cb:
+            return
+        rows = sorted({idx.row() for idx in self.vehicles_table.selectedIndexes()})
+        if not rows:
+            return
+        it = self.vehicles_table.item(rows[0], 0)
+        vid = it.data(Qt.UserRole) if it else None
+        if vid:
+            self._on_delete_vehicle_cb(int(vid))
+
+    def _emit_save_expense(self) -> None:
+        if not self._on_save_expense_cb:
+            return
+        self._on_save_expense_cb(
+            {
+                "vehicle_id": self.exp_vehicle_cb.currentData(),
+                "odometer_km": self.exp_odo_spin.value(),
+                "cost_center_code": self.cc_code_edit.text().strip(),
+                "cost_center_label": self.cc_label_edit.text().strip(),
+                "is_external_cost_center": self.ext_cc_chk.isChecked(),
+                "fuel_type": self.fuel_cb.currentData() or "diesel",
+                "quantity": self.qty_spin.value(),
+                "quantity_unit": self.unit_cb.currentText(),
+                "total_price": self.price_spin.value(),
+                "adblue_qty": self.adblue_qty.value(),
+                "adblue_price": self.adblue_price.value(),
+            }
+        )
+
 
 class TourPlanningWidget(QWidget):
-    """Tourenplanung: Betriebswoche Mo 06:00 bis Mo 05:59, Nachlaufzeit & 4-stufige Verspätungsampel."""
+    """Tourenplanung: Touren anlegen/bearbeiten/löschen, Betriebswoche Mo 06:00 bis Mo 05:59 & Nachlaufzeit."""
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        on_save_tour_cb: Optional[Callable[[Dict[str, Any], Optional[int]], None]] = None,
+        on_delete_tour_cb: Optional[Callable[[int], None]] = None,
+        parent=None,
+    ):
         super().__init__(parent)
+        self._on_save_tour_cb = on_save_tour_cb
+        self._on_delete_tour_cb = on_delete_tour_cb
+        self._tours: List[Dict[str, Any]] = []
+        self._editing_tour_id: Optional[int] = None
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
 
         title = QLabel("Tourenplanung")
         title.setStyleSheet("font-size: 20px; font-weight: 700;")
         layout.addWidget(title)
 
         form = QFormLayout()
+        self.tour_code_edit = QLineEdit()
+        self.tour_code_edit.setPlaceholderText("z. B. T-101")
         self.tour_name_edit = QLineEdit()
         self.tour_name_edit.setPlaceholderText("Tourenbezeichnung / Linie...")
+        self.band_cb = QComboBox()
+        self.band_cb.addItems(["F", "S", "N"])
+        self.start_edit = QLineEdit("06:00")
+        self.end_edit = QLineEdit("14:00")
         self.buffer_spin = QSpinBox()
         self.buffer_spin.setRange(0, 180)
         self.buffer_spin.setSuffix(" Min Nachlauf vor Ausstempeln")
-        form.addRow("Tour:", self.tour_name_edit)
+        self.crew_spin = QSpinBox()
+        self.crew_spin.setRange(1, 10)
+        self.crew_spin.setValue(2)
+
+        form.addRow("Kürzel:", self.tour_code_edit)
+        form.addRow("Tourname*:", self.tour_name_edit)
+        form.addRow("Schichtband (F/S/N):", self.band_cb)
+        form.addRow("Geplant Start:", self.start_edit)
+        form.addRow("Geplant Ende:", self.end_edit)
         form.addRow("Touren-Nachlaufzeit:", self.buffer_spin)
+        form.addRow("Besatzung:", self.crew_spin)
         layout.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        self.btn_save = QPushButton("Tour anlegen / speichern")
+        self.btn_save.clicked.connect(self._emit_save)
+        self.btn_clear = QPushButton("Neu / Leeren")
+        self.btn_clear.clicked.connect(self.clear_form)
+        self.btn_del = QPushButton("Tour löschen")
+        self.btn_del.clicked.connect(self._emit_delete)
+        btn_row.addWidget(self.btn_save)
+        btn_row.addWidget(self.btn_clear)
+        btn_row.addWidget(self.btn_del)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
 
         info = QLabel(
             "Betriebswoche: Mo 06:00 bis Mo 05:59 · Verspätungsampel: "
@@ -126,18 +343,98 @@ class TourPlanningWidget(QWidget):
         layout.addWidget(info)
 
         self.tours_table = QTableWidget(0, 6)
-        self.tours_table.setHorizontalHeaderLabels(["Tour", "Schicht (F/S/N)", "Geplant", "Ist / Ende", "Nachlauf", "Ampel"])
+        self.tours_table.setHorizontalHeaderLabels(["Kürzel", "Tour", "Schicht", "Geplant", "Nachlauf", "Besatzung"])
+        self.tours_table.cellDoubleClicked.connect(self._on_row_double_click)
         layout.addWidget(self.tours_table, 1)
+
+    def clear_form(self) -> None:
+        self._editing_tour_id = None
+        self.tour_code_edit.clear()
+        self.tour_name_edit.clear()
+        self.band_cb.setCurrentIndex(0)
+        self.start_edit.setText("06:00")
+        self.end_edit.setText("14:00")
+        self.buffer_spin.setValue(0)
+        self.crew_spin.setValue(2)
+        self.btn_save.setText("Tour anlegen / speichern")
+
+    def load_tours(self, tours: List[Dict[str, Any]]) -> None:
+        self._tours = list(tours or [])
+        self.tours_table.setRowCount(len(self._tours))
+        for r_idx, t in enumerate(self._tours):
+            vals = [
+                str(t.get("code") or ""),
+                str(t.get("name") or ""),
+                str(t.get("shift_band") or ""),
+                f"{t.get('planned_start') or ''} - {t.get('planned_end') or ''}",
+                f"{int(t.get('post_tour_buffer_min') or 0)} Min",
+                str(t.get("required_crew") or 2),
+            ]
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                it.setData(Qt.UserRole, t["id"])
+                self.tours_table.setItem(r_idx, c_idx, it)
+        self.tours_table.resizeColumnsToContents()
+
+    def _on_row_double_click(self, row: int, col: int) -> None:
+        if 0 <= row < len(self._tours):
+            t = self._tours[row]
+            self._editing_tour_id = int(t["id"])
+            self.tour_code_edit.setText(str(t.get("code") or ""))
+            self.tour_name_edit.setText(str(t.get("name") or ""))
+            self.band_cb.setCurrentText(str(t.get("shift_band") or "F"))
+            self.start_edit.setText(str(t.get("planned_start") or "06:00"))
+            self.end_edit.setText(str(t.get("planned_end") or "14:00"))
+            self.buffer_spin.setValue(int(t.get("post_tour_buffer_min") or 0))
+            self.crew_spin.setValue(int(t.get("required_crew") or 2))
+            self.btn_save.setText("Tour aktualisieren")
+
+    def _emit_save(self) -> None:
+        if not self._on_save_tour_cb:
+            return
+        self._on_save_tour_cb(
+            {
+                "code": self.tour_code_edit.text().strip(),
+                "name": self.tour_name_edit.text().strip(),
+                "shift_band": self.band_cb.currentText(),
+                "planned_start": self.start_edit.text().strip(),
+                "planned_end": self.end_edit.text().strip(),
+                "post_tour_buffer_min": self.buffer_spin.value(),
+                "required_crew": self.crew_spin.value(),
+            },
+            self._editing_tour_id,
+        )
+
+    def _emit_delete(self) -> None:
+        if not self._on_delete_tour_cb:
+            return
+        rows = sorted({idx.row() for idx in self.tours_table.selectedIndexes()})
+        if not rows:
+            return
+        it = self.tours_table.item(rows[0], 0)
+        tid = it.data(Qt.UserRole) if it else None
+        if tid:
+            self._on_delete_tour_cb(int(tid))
 
 
 class KeyManagementWidget(QWidget):
-    """Eigene Schlüsselverwaltung: Schlüssel / Schließfächer, Bestände, Zuordnung & Sperren."""
+    """Schlüsselverwaltung: Schlüssel anlegen/bearbeiten/löschen, Status & Hinweise."""
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        on_save_key_cb: Optional[Callable[[Dict[str, Any], Optional[int]], None]] = None,
+        on_delete_key_cb: Optional[Callable[[int], None]] = None,
+        parent=None,
+    ):
         super().__init__(parent)
+        self._on_save_key_cb = on_save_key_cb
+        self._on_delete_key_cb = on_delete_key_cb
+        self._keys: List[Dict[str, Any]] = []
+        self._editing_key_id: Optional[int] = None
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
 
         title = QLabel("Schlüsselverwaltung")
         title.setStyleSheet("font-size: 20px; font-weight: 700;")
@@ -147,17 +444,93 @@ class KeyManagementWidget(QWidget):
         self.key_code_edit = QLineEdit()
         self.key_code_edit.setPlaceholderText("Schlüssel-Nr. / Fach / Barcode...")
         self.key_title_edit = QLineEdit()
-        self.key_title_edit.setPlaceholderText("Bezeichnung (z. B. Tresor / Tor / Fahrzeugschlüssel)...")
+        self.key_title_edit.setPlaceholderText("Bezeichnung (z. B. Tresor / Tor / Fahrzeugschlüssel)*...")
         self.key_status_cb = QComboBox()
         self.key_status_cb.addItems(["verfügbar", "ausgegeben", "gesperrt", "verloren / in Klärung"])
+        self.key_notes_edit = QLineEdit()
+        self.key_notes_edit.setPlaceholderText("Hinweis / Zuordnung / Schließfach...")
+
         form.addRow("Schlüsselkennung:", self.key_code_edit)
-        form.addRow("Bezeichnung:", self.key_title_edit)
+        form.addRow("Bezeichnung*:", self.key_title_edit)
         form.addRow("Status:", self.key_status_cb)
+        form.addRow("Hinweis:", self.key_notes_edit)
         layout.addLayout(form)
 
-        self.keys_table = QTableWidget(0, 5)
-        self.keys_table.setHorizontalHeaderLabels(["Kennung", "Bezeichnung", "Status", "Zugewiesen an", "Hinweis"])
+        btn_row = QHBoxLayout()
+        self.btn_save = QPushButton("Schlüssel anlegen / speichern")
+        self.btn_save.clicked.connect(self._emit_save)
+        self.btn_clear = QPushButton("Neu / Leeren")
+        self.btn_clear.clicked.connect(self.clear_form)
+        self.btn_del = QPushButton("Schlüssel löschen")
+        self.btn_del.clicked.connect(self._emit_delete)
+        btn_row.addWidget(self.btn_save)
+        btn_row.addWidget(self.btn_clear)
+        btn_row.addWidget(self.btn_del)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        self.keys_table = QTableWidget(0, 4)
+        self.keys_table.setHorizontalHeaderLabels(["Kennung", "Bezeichnung", "Status", "Hinweis"])
+        self.keys_table.cellDoubleClicked.connect(self._on_row_double_click)
         layout.addWidget(self.keys_table, 1)
+
+    def clear_form(self) -> None:
+        self._editing_key_id = None
+        self.key_code_edit.clear()
+        self.key_title_edit.clear()
+        self.key_status_cb.setCurrentIndex(0)
+        self.key_notes_edit.clear()
+        self.btn_save.setText("Schlüssel anlegen / speichern")
+
+    def load_keys(self, keys: List[Dict[str, Any]]) -> None:
+        self._keys = list(keys or [])
+        self.keys_table.setRowCount(len(self._keys))
+        for r_idx, k in enumerate(self._keys):
+            vals = [
+                str(k.get("serial_number") or ""),
+                str(k.get("name") or ""),
+                str(k.get("status") or ""),
+                str(k.get("notes") or ""),
+            ]
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                it.setData(Qt.UserRole, k["id"])
+                self.keys_table.setItem(r_idx, c_idx, it)
+        self.keys_table.resizeColumnsToContents()
+
+    def _on_row_double_click(self, row: int, col: int) -> None:
+        if 0 <= row < len(self._keys):
+            k = self._keys[row]
+            self._editing_key_id = int(k["id"])
+            self.key_code_edit.setText(str(k.get("serial_number") or ""))
+            self.key_title_edit.setText(str(k.get("name") or ""))
+            self.key_status_cb.setCurrentText(str(k.get("status") or "verfügbar"))
+            self.key_notes_edit.setText(str(k.get("notes") or ""))
+            self.btn_save.setText("Schlüssel aktualisieren")
+
+    def _emit_save(self) -> None:
+        if not self._on_save_key_cb:
+            return
+        self._on_save_key_cb(
+            {
+                "serial_number": self.key_code_edit.text().strip(),
+                "name": self.key_title_edit.text().strip(),
+                "status": self.key_status_cb.currentText(),
+                "notes": self.key_notes_edit.text().strip(),
+            },
+            self._editing_key_id,
+        )
+
+    def _emit_delete(self) -> None:
+        if not self._on_delete_key_cb:
+            return
+        rows = sorted({idx.row() for idx in self.keys_table.selectedIndexes()})
+        if not rows:
+            return
+        it = self.keys_table.item(rows[0], 0)
+        kid = it.data(Qt.UserRole) if it else None
+        if kid:
+            self._on_delete_key_cb(int(kid))
 
 
 class PlanningWidget(QWidget):
@@ -166,8 +539,8 @@ class PlanningWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
 
         title = QLabel("Dienst- & Urlaubsplanung")
         title.setStyleSheet("font-size: 20px; font-weight: 700;")
