@@ -16,6 +16,8 @@ from config import (
     DEFAULT_AUTOPAUSE_RULES,
     DEFAULT_BACKUP_POLICY,
     DEFAULT_EXPORT_TEMPLATES,
+    DEFAULT_ITEM_MODULE_LABEL,
+    DEFAULT_WEEKDAY_WINDOWS,
     QR_DUPLICATE_LOCK_SECONDS,
     get_default_backup_dir,
     resolve_db_path,
@@ -117,6 +119,60 @@ def count_workdays_in_month(year: int, month: int, state: str = "Bundeseinheitli
     )
 
 
+
+def _parse_window_minutes(val: str, is_end: bool = False) -> Optional[int]:
+    raw = (val or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        h = int(raw)
+        if 0 <= h <= 24:
+            return h * 60
+        return None
+    if ":" in raw:
+        parts = raw.split(":", 1)
+        try:
+            h, m = int(parts[0]), int(parts[1])
+            if h == 24 and m == 0:
+                return 24 * 60
+            if 0 <= h <= 23 and 0 <= m <= 59:
+                return h * 60 + m
+        except ValueError:
+            return None
+    return 24 * 60 if is_end and raw == "24:00" else None
+
+
+def derive_shift_flags_from_windows(windows: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
+    """Leitet F (06-14), S (14-22) und N (22-06) aus den Tageszeitfenstern (00:00-24:00) ab."""
+    flags: Dict[str, int] = {}
+    for d in ["mo", "di", "mi", "do", "fr", "sa", "so"]:
+        spec = windows.get(d) or {"enabled": True, "from": "00:00", "to": "24:00"}
+        if not spec.get("enabled", True):
+            flags[f"{d}_f"] = 0
+            flags[f"{d}_s"] = 0
+            flags[f"{d}_n"] = 0
+            continue
+        s = _parse_window_minutes(str(spec.get("from", "00:00")), is_end=False)
+        e = _parse_window_minutes(str(spec.get("to", "24:00")), is_end=True)
+        if s is None:
+            s = 0
+        if e is None:
+            e = 1440
+        if e <= s:
+            # Fenster über Mitternacht (z. B. So 22:00 - 06:00 Mo)
+            intervals = [(s, 1440), (0, e)]
+        else:
+            intervals = [(s, e)]
+
+        def overlaps(a0: int, a1: int) -> bool:
+            return any(max(iv0, a0) < min(iv1, a1) for iv0, iv1 in intervals)
+
+        flags[f"{d}_f"] = 1 if overlaps(6 * 60, 14 * 60) else 0
+        flags[f"{d}_s"] = 1 if overlaps(14 * 60, 22 * 60) else 0
+        flags[f"{d}_n"] = 1 if (overlaps(22 * 60, 24 * 60) or overlaps(0, 6 * 60)) else 0
+    return flags
+
+
 class DatabaseRepository:
     def __init__(self, db_path: Optional[str] = None):
         self.startup_warning = ""
@@ -177,6 +233,7 @@ class DatabaseRepository:
                     abwesenheitsstunden REAL NOT NULL DEFAULT 8.0,
                     default_bereich TEXT NOT NULL,
                     location_name TEXT NOT NULL DEFAULT '',
+                    psa_serial TEXT NOT NULL DEFAULT '',
                     is_active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
@@ -218,6 +275,10 @@ class DatabaseRepository:
             conn.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('autopause_rules', ?)", (json.dumps(DEFAULT_AUTOPAUSE_RULES, ensure_ascii=False),))
             conn.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('backup_policy', ?)", (json.dumps(DEFAULT_BACKUP_POLICY, ensure_ascii=False),))
             conn.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('export_templates', ?)", (json.dumps(DEFAULT_EXPORT_TEMPLATES, ensure_ascii=False),))
+            conn.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('item_module_label', ?)", (DEFAULT_ITEM_MODULE_LABEL,))
+            emp_cols = {r[1] for r in conn.execute('PRAGMA table_info(employees)').fetchall()}
+            if 'psa_serial' not in emp_cols:
+                conn.execute("ALTER TABLE employees ADD COLUMN psa_serial TEXT NOT NULL DEFAULT ''")
             if conn.execute("SELECT COUNT(*) AS cnt FROM departments").fetchone()["cnt"] == 0:
                 for idx, area_name in enumerate(DEFAULT_AREAS, start=1):
                     conn.execute("INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)", (area_name, idx, now))
@@ -258,6 +319,25 @@ class DatabaseRepository:
             conn.execute("INSERT INTO app_settings (key, value) VALUES ('logo_path', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (clean,))
             self._write_audit(conn, actor_username, "SETTING_UPDATE", "app_settings", None, "logo_path", f"Logo -> '{clean}'")
         return True, "Logo-Pfad aktualisiert."
+
+
+    def get_item_module_label(self) -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM app_settings WHERE key = 'item_module_label'").fetchone()
+            val = (row["value"] or "").strip() if row else ""
+            return val or DEFAULT_ITEM_MODULE_LABEL
+
+    def set_item_module_label(self, actor_username: str, new_label: str) -> Tuple[bool, str]:
+        clean = (new_label or "").strip() or DEFAULT_ITEM_MODULE_LABEL
+        with self._connect() as conn:
+            old = self.get_item_module_label()
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('item_module_label', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (clean,),
+            )
+            self._write_audit(conn, actor_username, "SETTING_UPDATE", "app_settings", None, "item_module_label", f"'{old}' -> '{clean}'")
+        return True, f"Bezeichnung gespeichert: '{clean}'."
 
     def get_autopause_rules(self) -> Dict[str, Any]:
         with self._connect() as conn:
@@ -433,16 +513,27 @@ class DatabaseRepository:
             row = conn.execute("SELECT * FROM employees WHERE is_active = 1 AND LOWER(TRIM(pos_nr)) = ? LIMIT 1", (clean,)).fetchone()
             return dict(row) if row else None
 
+    def _ensure_availability_schema(self, conn: sqlite3.Connection) -> bool:
+        has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='employee_availability'").fetchone() is not None
+        if not has_tbl:
+            return False
+        av_cols = {r[1] for r in conn.execute("PRAGMA table_info(employee_availability)").fetchall()}
+        if "weekday_windows_json" not in av_cols:
+            conn.execute("ALTER TABLE employee_availability ADD COLUMN weekday_windows_json TEXT NOT NULL DEFAULT ''")
+        return True
+
     def create_employee(self, actor_username: str, data: Dict[str, Any]) -> Tuple[bool, str]:
         pos_nr = (data.get("pos_nr") or "").strip()
         nachname = (data.get("nachname") or "").strip()
         vorname = (data.get("vorname") or "").strip()
+        psa_serial = (data.get("psa_serial") or "").strip()
+        windows = data.get("weekday_windows") if isinstance(data.get("weekday_windows"), dict) else dict(DEFAULT_WEEKDAY_WINDOWS)
         if not nachname or not vorname:
             return False, "Nachname und Vorname sind Pflichtfelder."
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO employees (pos_nr, nachname, vorname, wochenstunden, abwesenheitsstunden, default_bereich, location_name, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO employees (pos_nr, nachname, vorname, wochenstunden, abwesenheitsstunden, default_bereich, location_name, psa_serial, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     pos_nr,
                     nachname,
@@ -451,18 +542,27 @@ class DatabaseRepository:
                     float(data.get("abwesenheitsstunden", 8.0) or 8.0),
                     (data.get("default_bereich") or "Bereich 1").strip(),
                     (data.get("location_name") or "").strip(),
+                    psa_serial,
                     int(data.get("is_active", 1)),
                     now,
                 ),
             )
-            try:
-                conn.execute("INSERT OR IGNORE INTO employee_availability (employee_id, updated_at) VALUES (?, ?)", (cur.lastrowid, now))
-            except sqlite3.OperationalError:
-                pass
-            self._write_audit(conn, actor_username, "EMP_CREATE", "employee", cur.lastrowid, f"{pos_nr} {nachname}, {vorname}", "Mitarbeiter angelegt")
+            emp_id = cur.lastrowid
+            if self._ensure_availability_schema(conn):
+                flags = derive_shift_flags_from_windows(windows)
+                cols = list(flags.keys()) + ["assigned_serial", "weekday_windows_json"]
+                vals = [flags[k] for k in flags.keys()] + [psa_serial, json.dumps(windows, ensure_ascii=False)]
+                assignments = ", ".join(f"{c} = ?" for c in cols) + ", updated_at = ?"
+                conn.execute(
+                    f"INSERT INTO employee_availability (employee_id, {', '.join(cols)}, updated_at) VALUES (?, {', '.join(['?']*len(cols))}, ?) "
+                    f"ON CONFLICT(employee_id) DO UPDATE SET {assignments}",
+                    [emp_id] + vals + [now] + vals + [now],
+                )
+            self._write_audit(conn, actor_username, "EMP_CREATE", "employee", emp_id, f"{pos_nr} {nachname}, {vorname}", "Mitarbeiter angelegt")
         return True, f"Mitarbeiter '{nachname}, {vorname}' angelegt."
 
     def update_employee(self, actor_username: str, emp_id: int, data: Dict[str, Any]) -> Tuple[bool, str]:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
             old = conn.execute("SELECT * FROM employees WHERE id = ?", (emp_id,)).fetchone()
             if not old:
@@ -470,10 +570,11 @@ class DatabaseRepository:
             pos_nr = (data.get("pos_nr") or "").strip()
             nachname = (data.get("nachname") or "").strip()
             vorname = (data.get("vorname") or "").strip()
+            psa_serial = (data.get("psa_serial") if "psa_serial" in data else (old["psa_serial"] if "psa_serial" in old.keys() else "") or "").strip()
             if not nachname or not vorname:
                 return False, "Nachname und Vorname sind Pflichtfelder."
             conn.execute(
-                "UPDATE employees SET pos_nr = ?, nachname = ?, vorname = ?, wochenstunden = ?, abwesenheitsstunden = ?, default_bereich = ?, location_name = ?, is_active = ? WHERE id = ?",
+                "UPDATE employees SET pos_nr = ?, nachname = ?, vorname = ?, wochenstunden = ?, abwesenheitsstunden = ?, default_bereich = ?, location_name = ?, psa_serial = ?, is_active = ? WHERE id = ?",
                 (
                     pos_nr,
                     nachname,
@@ -482,12 +583,45 @@ class DatabaseRepository:
                     float(data.get("abwesenheitsstunden", old["abwesenheitsstunden"])),
                     (data.get("default_bereich") or old["default_bereich"]).strip(),
                     (data.get("location_name") or old["location_name"]).strip(),
+                    psa_serial,
                     int(data.get("is_active", old["is_active"])),
                     emp_id,
                 ),
             )
+            if self._ensure_availability_schema(conn):
+                windows = data.get("weekday_windows")
+                if isinstance(windows, dict):
+                    flags = derive_shift_flags_from_windows(windows)
+                    cols = list(flags.keys()) + ["assigned_serial", "weekday_windows_json"]
+                    vals = [flags[k] for k in flags.keys()] + [psa_serial, json.dumps(windows, ensure_ascii=False)]
+                else:
+                    cols = ["assigned_serial"]
+                    vals = [psa_serial]
+                assignments = ", ".join(f"{c} = ?" for c in cols) + ", updated_at = ?"
+                conn.execute(
+                    f"INSERT INTO employee_availability (employee_id, {', '.join(cols)}, updated_at) VALUES (?, {', '.join(['?']*len(cols))}, ?) "
+                    f"ON CONFLICT(employee_id) DO UPDATE SET {assignments}",
+                    [emp_id] + vals + [now] + vals + [now],
+                )
             self._write_audit(conn, actor_username, "EMP_UPDATE", "employee", emp_id, f"{pos_nr} {nachname}, {vorname}", "Stammdaten aktualisiert", dict(old), data)
         return True, "Mitarbeiter aktualisiert."
+
+    def get_employee_weekday_windows(self, emp_id: int) -> Dict[str, Dict[str, Any]]:
+        out = {k: dict(v) for k, v in DEFAULT_WEEKDAY_WINDOWS.items()}
+        with self._connect() as conn:
+            if not self._ensure_availability_schema(conn):
+                return out
+            row = conn.execute("SELECT weekday_windows_json FROM employee_availability WHERE employee_id = ?", (emp_id,)).fetchone()
+            if row and row["weekday_windows_json"]:
+                try:
+                    loaded = json.loads(row["weekday_windows_json"])
+                    if isinstance(loaded, dict):
+                        for k in out:
+                            if isinstance(loaded.get(k), dict):
+                                out[k].update(loaded[k])
+                except Exception:
+                    pass
+        return out
 
     def delete_employee(self, actor_username: str, emp_id: int) -> Tuple[bool, str]:
         with self._connect() as conn:

@@ -436,9 +436,9 @@ class KeyManagementWidget(QWidget):
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(10)
 
-        title = QLabel("Schlüsselverwaltung")
-        title.setStyleSheet("font-size: 20px; font-weight: 700;")
-        layout.addWidget(title)
+        self.title_lbl = QLabel("Schlüsselverwaltung")
+        self.title_lbl.setStyleSheet("font-size: 20px; font-weight: 700;")
+        layout.addWidget(self.title_lbl)
 
         form = QFormLayout()
         self.key_code_edit = QLineEdit()
@@ -473,6 +473,12 @@ class KeyManagementWidget(QWidget):
         self.keys_table.setHorizontalHeaderLabels(["Kennung", "Bezeichnung", "Status", "Hinweis"])
         self.keys_table.cellDoubleClicked.connect(self._on_row_double_click)
         layout.addWidget(self.keys_table, 1)
+
+    def set_module_label(self, label: str) -> None:
+        clean = (label or '').strip() or 'Schlüsselverwaltung'
+        self.title_lbl.setText(clean)
+        self.btn_save.setText('Eintrag anlegen / speichern' if self._editing_key_id is None else 'Eintrag aktualisieren')
+        self.btn_del.setText('Eintrag löschen')
 
     def clear_form(self) -> None:
         self._editing_key_id = None

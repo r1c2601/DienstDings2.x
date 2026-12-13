@@ -131,21 +131,25 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._build_settings_tabs())          # 7: Einstellungen (inkl. Bereiche & Standorte)
         self.stack.addWidget(self._build_audit_page())             # 8: Änderungsprotokoll
 
+        item_lbl = self.repo.get_item_module_label()
+        self.keys_widget.set_module_label(item_lbl)
         nav_items = [
             ("Dienst- / Urlaubsplanung", 0),
             ("Tourenplanung", 1),
             ("Fuhrparkverwaltung", 2),
             ("Zeiterfassung", 3),
             ("Ausgabe / Rücknahme", 4),
-            ("Schlüsselverwaltung", 5),
+            (item_lbl, 5),
             ("Personalstammdaten", 6),
             ("Einstellungen", 7),
             ("Änderungsprotokoll", 8),
         ]
+        self._nav_buttons: Dict[int, QPushButton] = {}
         for text, idx in nav_items:
             btn = QPushButton(text)
             btn.clicked.connect(lambda checked=False, i=idx: self._switch_page(i))
             sb_layout.addWidget(btn)
+            self._nav_buttons[idx] = btn
 
         sb_layout.addStretch()
         self.session_lbl = QLabel("Status: Gesperrt / Abgemeldet")
@@ -270,7 +274,48 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(self._build_settings_page(), "Allgemein & Backup")
         tabs.addTab(self._build_areas_page(), "Bereiche & Standorte")
+        tabs.addTab(self._build_item_settings_page(), "Itemverwaltung")
         return tabs
+
+    def _build_item_settings_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+
+        lbl = QLabel("Itemverwaltung – Menübezeichnung anpassen")
+        lbl.setStyleSheet("font-size: 16px; font-weight: 700;")
+        layout.addWidget(lbl)
+
+        hint = QLabel(
+            "Hier kann der Menüpunkt 'Schlüsselverwaltung' frei umbenannt werden "
+            "(z. B. Schlüsselverwaltung, Waffen- & Geräteverwaltung, PSA-Ausgabe, Itemverwaltung)."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #475569; font-size: 12px;")
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        self.item_label_edit = QLineEdit(self.repo.get_item_module_label())
+        self.item_label_edit.setPlaceholderText("z. B. Schlüsselverwaltung")
+        form.addRow("Anzeigename im Menü & Titel:", self.item_label_edit)
+        layout.addLayout(form)
+
+        btn_save_item = QPushButton("Bezeichnung übernehmen")
+        btn_save_item.clicked.connect(self._save_item_module_label)
+        layout.addWidget(btn_save_item, 0, Qt.AlignLeft)
+        layout.addStretch()
+        return page
+
+    def _save_item_module_label(self) -> None:
+        ok, msg = self.repo.set_item_module_label(self._actor(), self.item_label_edit.text())
+        if ok:
+            new_lbl = self.repo.get_item_module_label()
+            if 5 in self._nav_buttons:
+                self._nav_buttons[5].setText(new_lbl)
+            self.keys_widget.set_module_label(new_lbl)
+            self._load_audit_table()
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Itemverwaltung", msg)
 
     # --- Fahrzeuge / Touren / Schlüssel ---
     def _load_fleet_widget(self) -> None:
@@ -620,8 +665,8 @@ class MainWindow(QMainWindow):
         top.addStretch()
         layout.addLayout(top)
 
-        self.emp_table = QTableWidget(0, 6)
-        self.emp_table.setHorizontalHeaderLabels(["PNr", "Nachname", "Vorname", "Wochenstd.", "Bereich", "Standort"])
+        self.emp_table = QTableWidget(0, 7)
+        self.emp_table.setHorizontalHeaderLabels(["PNr", "Seriennummer PSA", "Nachname", "Vorname", "Wochenstd.", "Bereich", "Standort"])
         layout.addWidget(self.emp_table, 1)
         return page
 
@@ -631,7 +676,7 @@ class MainWindow(QMainWindow):
         emps = self.repo.list_employees(include_inactive=True, location_filter=self._cur_loc())
         self.emp_table.setRowCount(len(emps))
         for r_idx, e in enumerate(emps):
-            vals = [str(e.get("pos_nr") or ""), str(e.get("nachname") or ""), str(e.get("vorname") or ""), str(e.get("wochenstunden") or 40.0), str(e.get("default_bereich") or ""), str(e.get("location_name") or "")]
+            vals = [str(e.get("pos_nr") or ""), str(e.get("psa_serial") or ""), str(e.get("nachname") or ""), str(e.get("vorname") or ""), str(e.get("wochenstunden") or 40.0), str(e.get("default_bereich") or ""), str(e.get("location_name") or "")]
             for c_idx, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
                 it.setData(Qt.UserRole, e["id"])
@@ -674,12 +719,14 @@ class MainWindow(QMainWindow):
                 self._actor(),
                 {
                     "pos_nr": dlg.pos_edit.text(),
+                    "psa_serial": dlg.psa_serial_edit.text(),
                     "nachname": dlg.nachname_edit.text(),
                     "vorname": dlg.vorname_edit.text(),
                     "wochenstunden": dlg.wstd_spin.value(),
                     "abwesenheitsstunden": dlg.astd_spin.value(),
                     "default_bereich": dlg.bereich_cb.currentText(),
                     "location_name": dlg.loc_cb.currentText(),
+                    "weekday_windows": dlg.get_weekday_windows(),
                 },
             )
             self._refresh_all()
@@ -692,13 +739,21 @@ class MainWindow(QMainWindow):
         emp = next((x for x in self.repo.list_employees(True) if x["id"] == emp_id), None)
         if not emp:
             return
-        dlg = EmployeeDialog(self.repo.get_department_names(), standorte=self.repo.get_location_names(), emp=emp, parent=self)
+        cur_windows = self.repo.get_employee_weekday_windows(emp_id)
+        dlg = EmployeeDialog(
+            self.repo.get_department_names(),
+            standorte=self.repo.get_location_names(),
+            emp=emp,
+            weekday_windows=cur_windows,
+            parent=self,
+        )
         if dlg.exec() == EmployeeDialog.Accepted:
             self.repo.update_employee(
                 self._actor(),
                 emp_id,
                 {
                     "pos_nr": dlg.pos_edit.text(),
+                    "psa_serial": dlg.psa_serial_edit.text(),
                     "nachname": dlg.nachname_edit.text(),
                     "vorname": dlg.vorname_edit.text(),
                     "wochenstunden": dlg.wstd_spin.value(),
@@ -706,6 +761,7 @@ class MainWindow(QMainWindow):
                     "default_bereich": dlg.bereich_cb.currentText(),
                     "location_name": dlg.loc_cb.currentText(),
                     "is_active": emp["is_active"],
+                    "weekday_windows": dlg.get_weekday_windows(),
                 },
             )
             self._refresh_all()

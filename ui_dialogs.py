@@ -12,14 +12,17 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QGridLayout,
+    QGroupBox,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
 )
 
-from config import ABWESENHEITS_TYPEN, AVAILABLE_EXPORT_COLUMNS, ROLE_LABELS
+from config import ABWESENHEITS_TYPEN, AVAILABLE_EXPORT_COLUMNS, DEFAULT_WEEKDAY_WINDOWS, ROLE_LABELS, WEEKDAY_DEFS
 
 
 class AuthSessionManager:
@@ -75,12 +78,59 @@ class LoginDialog(QDialog):
 
 
 class EmployeeDialog(QDialog):
-    def __init__(self, bereiche: List[str], standorte: Optional[List[str]] = None, emp: Optional[Dict[str, Any]] = None, parent=None):
+    def __init__(
+        self,
+        bereiche: List[str],
+        standorte: Optional[List[str]] = None,
+        emp: Optional[Dict[str, Any]] = None,
+        weekday_windows: Optional[Dict[str, Dict[str, Any]]] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Mitarbeiter bearbeiten" if emp else "Mitarbeiter anlegen")
+        self.setMinimumWidth(540)
         layout = QVBoxLayout(self)
         form = QFormLayout()
         self.pos_edit = QLineEdit(str(emp.get("pos_nr") or "") if emp else "")
+        self.psa_serial_edit = QLineEdit(str(emp.get("psa_serial") or "") if emp else "")
+        self.psa_serial_edit.setPlaceholderText("Basis für Ausgabe / Rücknahme (z. B. Waffe, Funkgerät...)")
+
+        psa_info_text = (
+            "Beispiele für Seriennummer PSA (bildet zusammen mit der Personalnummer "
+            "die Basis für Ausgabe und Rücknahme):\n"
+            "• Dienstwaffe / Waffenseriennummer\n"
+            "• Funkgerät / TETRA-Gerät\n"
+            "• Diensthandy / MDE-Scanner\n"
+            "• Bodycam / Schutzweste\n"
+            "• Dienstausweis- / Transponderkennung"
+        )
+        btn_psa_info = QPushButton("i")
+        btn_psa_info.setFixedSize(20, 20)
+        btn_psa_info.setCursor(Qt.PointingHandCursor)
+        btn_psa_info.setToolTip(psa_info_text)
+        btn_psa_info.setStyleSheet(
+            "QPushButton {"
+            "  border: 1px solid #475569;"
+            "  border-radius: 10px;"
+            "  font-weight: 700;"
+            "  font-size: 11px;"
+            "  color: #1E3A8A;"
+            "  background-color: #E2E8F0;"
+            "  padding: 0px;"
+            "}"
+            "QPushButton:hover { background-color: #CBD5E1; }"
+        )
+        btn_psa_info.clicked.connect(
+            lambda: QMessageBox.information(self, "Seriennummer PSA – Beispiele", psa_info_text)
+        )
+
+        psa_label_widget = QWidget()
+        psa_label_row = QHBoxLayout(psa_label_widget)
+        psa_label_row.setContentsMargins(0, 0, 0, 0)
+        psa_label_row.setSpacing(5)
+        psa_label_row.addWidget(QLabel("Seriennummer PSA"))
+        psa_label_row.addWidget(btn_psa_info)
+
         self.nachname_edit = QLineEdit(str(emp.get("nachname") or "") if emp else "")
         self.vorname_edit = QLineEdit(str(emp.get("vorname") or "") if emp else "")
         self.wstd_spin = QSpinBox()
@@ -99,6 +149,7 @@ class EmployeeDialog(QDialog):
         if emp and emp.get("location_name"):
             self.loc_cb.setCurrentText(emp["location_name"])
         form.addRow("Personal-Nr.:", self.pos_edit)
+        form.addRow(psa_label_widget, self.psa_serial_edit)
         form.addRow("Nachname:", self.nachname_edit)
         form.addRow("Vorname:", self.vorname_edit)
         form.addRow("Wochenstunden:", self.wstd_spin)
@@ -106,10 +157,61 @@ class EmployeeDialog(QDialog):
         form.addRow("Standard-Bereich:", self.bereich_cb)
         form.addRow("Standort:", self.loc_cb)
         layout.addLayout(form)
+
+        win_box = QGroupBox("Grunddefinition Arbeitszeiten (mögliche Einsatzzeiten je Wochentag)")
+        win_vbox = QVBoxLayout(win_box)
+        win_hint = QLabel(
+            "Beispiele: 00:00 bis 24:00 = frei verfügbar für alle Schichten; "
+            "Freitag 00:00 bis 12:00 oder 06:00 bis 14:00; "
+            "Sonntag 22:00 bis 06:00 (Übergang in Montag)."
+        )
+        win_hint.setWordWrap(True)
+        win_hint.setStyleSheet("color: #475569; font-size: 11px;")
+        win_vbox.addWidget(win_hint)
+
+        grid = QGridLayout()
+        grid.addWidget(QLabel("Tag"), 0, 0)
+        grid.addWidget(QLabel("Von (HH:MM)"), 0, 1)
+        grid.addWidget(QLabel("Bis (HH:MM)"), 0, 2)
+
+        initial_windows = weekday_windows if isinstance(weekday_windows, dict) else DEFAULT_WEEKDAY_WINDOWS
+        self._day_controls: Dict[str, Any] = {}
+        for r_idx, (d_key, d_label) in enumerate(WEEKDAY_DEFS, start=1):
+            spec = initial_windows.get(d_key) or {"enabled": True, "from": "00:00", "to": "24:00"}
+            chk = QCheckBox(d_label)
+            chk.setChecked(bool(spec.get("enabled", True)))
+            from_edit = QLineEdit(str(spec.get("from", "00:00")))
+            from_edit.setPlaceholderText("00:00")
+            from_edit.setMaximumWidth(95)
+            to_edit = QLineEdit(str(spec.get("to", "24:00")))
+            to_edit.setPlaceholderText("24:00")
+            to_edit.setMaximumWidth(95)
+            chk.toggled.connect(from_edit.setEnabled)
+            chk.toggled.connect(to_edit.setEnabled)
+            from_edit.setEnabled(chk.isChecked())
+            to_edit.setEnabled(chk.isChecked())
+            grid.addWidget(chk, r_idx, 0)
+            grid.addWidget(from_edit, r_idx, 1)
+            grid.addWidget(to_edit, r_idx, 2)
+            self._day_controls[d_key] = (chk, from_edit, to_edit)
+
+        win_vbox.addLayout(grid)
+        layout.addWidget(win_box)
+
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
+
+    def get_weekday_windows(self) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for d_key, (chk, from_edit, to_edit) in self._day_controls.items():
+            out[d_key] = {
+                "enabled": chk.isChecked(),
+                "from": (from_edit.text().strip() or "00:00"),
+                "to": (to_edit.text().strip() or "24:00"),
+            }
+        return out
 
 
 class BulkShiftDialog(QDialog):

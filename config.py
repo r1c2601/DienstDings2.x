@@ -341,3 +341,20 @@ AUDIT_ACTION_LABELS = {
     "VEHICLE_DELETE": "Fahrzeug gelöscht",
     "FLEET_EXPENSE_ADD": "Tank-/Kostenbeleg erfasst",
 }
+
+DEFAULT_ITEM_MODULE_LABEL = "Schlüsselverwaltung"
+
+WEEKDAY_DEFS = [
+    ("mo", "Montag"),
+    ("di", "Dienstag"),
+    ("mi", "Mittwoch"),
+    ("do", "Donnerstag"),
+    ("fr", "Freitag"),
+    ("sa", "Samstag"),
+    ("so", "Sonntag"),
+]
+
+DEFAULT_WEEKDAY_WINDOWS: Dict[str, Dict[str, Any]] = {
+    key: {"enabled": True, "from": "00:00", "to": "24:00"}
+    for key, _ in WEEKDAY_DEFS
+}
