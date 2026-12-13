@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QStackedWidget,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -49,7 +50,13 @@ from ui_dialogs import (
     EmployeeDialog,
 )
 from ui_handover_v2 import HandoverModuleWidget
-from ui_v2_modules import FleetAndMatrixWidget
+from ui_v2_modules import (
+    EmployeeMatrixTabWidget,
+    FleetManagerWidget,
+    KeyManagementWidget,
+    PlanningWidget,
+    TourPlanningWidget,
+)
 
 
 class MainWindow(QMainWindow):
@@ -60,7 +67,7 @@ class MainWindow(QMainWindow):
         self._run_startup_v2_db_check()
         self.repo.run_tiered_background_backup("system")
 
-        self.resize(1440, 900)
+        self.resize(1460, 920)
         self.setWindowTitle(f"{self.repo.get_app_title()} ({APP_VERSION})")
 
         root = QWidget()
@@ -70,7 +77,7 @@ class MainWindow(QMainWindow):
         main_layout.setSpacing(0)
 
         sidebar = QFrame()
-        sidebar.setFixedWidth(240)
+        sidebar.setFixedWidth(245)
         sidebar.setStyleSheet("background-color: #F1F5F9; border-right: 1px solid #CBD5E1;")
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(12, 16, 12, 14)
@@ -98,26 +105,31 @@ class MainWindow(QMainWindow):
         sb_layout.addWidget(self.loc_filter_cb)
 
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._build_daily_page())
-        self.stack.addWidget(self._build_month_page())
+        self.planning_widget = PlanningWidget()
+        self.stack.addWidget(self.planning_widget)                 # 0: Dienst-/Urlaubsplanung
+        self.tour_widget = TourPlanningWidget()
+        self.stack.addWidget(self.tour_widget)                     # 1: Tourenplanung
+        self.fleet_widget = FleetManagerWidget()
+        self.stack.addWidget(self.fleet_widget)                    # 2: Fuhrparkverwaltung
+        self.stack.addWidget(self._build_time_tracking_tabs())     # 3: Zeiterfassung (Tabs: Tageserfassung & Monatsübersicht)
         self.handover_widget = HandoverModuleWidget(app_title=self.repo.get_app_title())
-        self.stack.addWidget(self.handover_widget)
-        self.fleet_widget = FleetAndMatrixWidget()
-        self.stack.addWidget(self.fleet_widget)
-        self.stack.addWidget(self._build_employees_page())
-        self.stack.addWidget(self._build_areas_page())
-        self.stack.addWidget(self._build_settings_page())
-        self.stack.addWidget(self._build_audit_page())
+        self.stack.addWidget(self.handover_widget)                 # 4: Ausgabe / Rücknahme
+        self.keys_widget = KeyManagementWidget()
+        self.stack.addWidget(self.keys_widget)                     # 5: Schlüsselverwaltung
+        self.stack.addWidget(self._build_employees_tabs())         # 6: Personalstammdaten (Tabs: Stammdaten & Einsatzmatrix)
+        self.stack.addWidget(self._build_settings_tabs())          # 7: Einstellungen (inkl. Bereiche & Standorte)
+        self.stack.addWidget(self._build_audit_page())             # 8: Änderungsprotokoll
 
         nav_items = [
-            ("Tageserfassung", 0),
-            ("Monatsübersicht", 1),
-            ("Ausgabe / Rücknahme", 2),
-            ("Fuhrpark & Matrix", 3),
-            ("Mitarbeiter", 4),
-            ("Bereiche & Standorte", 5),
-            ("Einstellungen", 6),
-            ("Änderungsprotokoll", 7),
+            ("Dienst- / Urlaubsplanung", 0),
+            ("Tourenplanung", 1),
+            ("Fuhrparkverwaltung", 2),
+            ("Zeiterfassung", 3),
+            ("Ausgabe / Rücknahme", 4),
+            ("Schlüsselverwaltung", 5),
+            ("Personalstammdaten", 6),
+            ("Einstellungen", 7),
+            ("Änderungsprotokoll", 8),
         ]
         for text, idx in nav_items:
             btn = QPushButton(text)
@@ -125,13 +137,13 @@ class MainWindow(QMainWindow):
             sb_layout.addWidget(btn)
 
         sb_layout.addStretch()
-        self.session_lbl = QLabel("Nicht angemeldet")
-        self.session_lbl.setStyleSheet("font-size: 11px; color: #475569;")
+        self.session_lbl = QLabel("Status: Gesperrt / Abgemeldet")
+        self.session_lbl.setStyleSheet("font-size: 11px; color: #334155; font-weight: 600;")
         sb_layout.addWidget(self.session_lbl)
 
-        btn_login = QPushButton("Anmelden / Abmelden")
-        btn_login.clicked.connect(self._toggle_auth)
-        sb_layout.addWidget(btn_login)
+        self.btn_auth = QPushButton("Sperren / Anmelden")
+        self.btn_auth.clicked.connect(self._toggle_auth)
+        sb_layout.addWidget(self.btn_auth)
 
         main_layout.addWidget(sidebar)
         main_layout.addWidget(self.stack, 1)
@@ -196,11 +208,11 @@ class MainWindow(QMainWindow):
     def _toggle_auth(self) -> None:
         if self.auth.is_valid():
             self.auth.logout()
-            self.session_lbl.setText("Abgemeldet")
+            self.session_lbl.setText("Status: Gesperrt / Abgemeldet")
         else:
-            u = self.auth.require_auth(self, "Manuelle Anmeldung für Bearbeitungen und Exports.")
+            u = self.auth.require_auth(self, "Anmeldung für Bearbeitungen, Stornos und Exports.")
             if u:
-                self.session_lbl.setText(f"{u['username']} ({ROLE_LABELS.get(u['role'], u['role'])})")
+                self.session_lbl.setText(f"Status: Aktiv ({u['username']} · {ROLE_LABELS.get(u['role'], u['role'])})")
 
     def _switch_page(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
@@ -215,15 +227,36 @@ class MainWindow(QMainWindow):
     def _refresh_all(self) -> None:
         if self.auth.is_valid():
             u = self.auth.current_user
-            self.session_lbl.setText(f"{u['username']} ({ROLE_LABELS.get(u['role'], u['role'])})")
+            self.session_lbl.setText(f"Status: Aktiv ({u['username']} · {ROLE_LABELS.get(u['role'], u['role'])})")
         else:
-            self.session_lbl.setText("Nicht angemeldet")
+            self.session_lbl.setText("Status: Gesperrt / Abgemeldet")
         self._load_daily_table()
         self._load_month_table()
         self._load_employees_table()
+        self._load_matrix_tab()
+        self._load_planning_table()
         self._load_areas_lists()
         self._load_settings_form()
         self._load_audit_table()
+
+    def _build_time_tracking_tabs(self) -> QWidget:
+        tabs = QTabWidget()
+        tabs.addTab(self._build_daily_page(), "Tageserfassung")
+        tabs.addTab(self._build_month_page(), "Monatsübersicht")
+        return tabs
+
+    def _build_employees_tabs(self) -> QWidget:
+        tabs = QTabWidget()
+        tabs.addTab(self._build_employees_page(), "Personalstammdaten")
+        self.matrix_tab = EmployeeMatrixTabWidget(on_save_cb=self._on_save_matrix_row)
+        tabs.addTab(self.matrix_tab, "Einsatzmatrix")
+        return tabs
+
+    def _build_settings_tabs(self) -> QWidget:
+        tabs = QTabWidget()
+        tabs.addTab(self._build_settings_page(), "Allgemein & Backup")
+        tabs.addTab(self._build_areas_page(), "Bereiche & Standorte")
+        return tabs
 
     def _build_daily_page(self) -> QWidget:
         page = QWidget()
@@ -283,6 +316,8 @@ class MainWindow(QMainWindow):
         return page
 
     def _load_daily_table(self) -> None:
+        if not hasattr(self, "daily_table"):
+            return
         d_str = self.daily_date.date().toString("yyyy-MM-dd")
         entries = self.repo.list_day_entries(d_str, location_filter=self._cur_loc())
         self.daily_table.setRowCount(len(entries))
@@ -496,7 +531,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
 
         top = QHBoxLayout()
-        lbl = QLabel("Mitarbeiter")
+        lbl = QLabel("Personalstammdaten")
         lbl.setStyleSheet("font-size: 20px; font-weight: 700;")
         top.addWidget(lbl)
         btn_add = QPushButton("Mitarbeiter anlegen")
@@ -529,6 +564,35 @@ class MainWindow(QMainWindow):
                 self.emp_table.setItem(r_idx, c_idx, it)
         self.emp_table.resizeColumnsToContents()
 
+    def _load_matrix_tab(self) -> None:
+        if not hasattr(self, "matrix_tab"):
+            return
+        self.matrix_tab.load_rows(self.repo.list_employee_availabilities(location_filter=self._cur_loc()))
+
+    def _on_save_matrix_row(self, emp_id: int, payload: Dict[str, Any]) -> None:
+        ok, msg = self.repo.save_employee_availability(self._actor(), emp_id, payload)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Einsatzmatrix", msg)
+        self._load_matrix_tab()
+        self._load_audit_table()
+
+    def _load_planning_table(self) -> None:
+        if not hasattr(self, "planning_widget"):
+            return
+        emps = self.repo.list_employees(include_inactive=False, location_filter=self._cur_loc())
+        tbl = self.planning_widget.plan_table
+        tbl.setRowCount(len(emps))
+        for r_idx, e in enumerate(emps):
+            vals = [
+                str(e.get("pos_nr") or ""),
+                f"{e.get('nachname')}, {e.get('vorname')}",
+                str(e.get("location_name") or ""),
+                str(e.get("default_bereich") or ""),
+                "Bereit für Dienst-/Urlaubsplanung",
+            ]
+            for c_idx, txt in enumerate(vals):
+                tbl.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+        tbl.resizeColumnsToContents()
+
     def _on_add_emp(self) -> None:
         dlg = EmployeeDialog(self.repo.get_department_names(), standorte=self.repo.get_location_names(), parent=self)
         if dlg.exec() == EmployeeDialog.Accepted:
@@ -544,7 +608,7 @@ class MainWindow(QMainWindow):
                     "location_name": dlg.loc_cb.currentText(),
                 },
             )
-            self._load_employees_table()
+            self._refresh_all()
 
     def _on_edit_emp(self) -> None:
         rows = sorted({idx.row() for idx in self.emp_table.selectedIndexes()})
@@ -570,7 +634,7 @@ class MainWindow(QMainWindow):
                     "is_active": emp["is_active"],
                 },
             )
-            self._load_employees_table()
+            self._refresh_all()
 
     def _on_del_emp(self) -> None:
         rows = sorted({idx.row() for idx in self.emp_table.selectedIndexes()})
@@ -579,7 +643,7 @@ class MainWindow(QMainWindow):
         emp_id = self.emp_table.item(rows[0], 0).data(Qt.UserRole)
         if QMessageBox.question(self, "Löschen", "Mitarbeiter wirklich löschen?") == QMessageBox.Yes:
             self.repo.delete_employee(self._actor(), emp_id)
-            self._load_employees_table()
+            self._refresh_all()
 
     def _build_areas_page(self) -> QWidget:
         page = QWidget()

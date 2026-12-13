@@ -538,7 +538,10 @@ class DatabaseRepository:
                     now,
                 ),
             )
-            conn.execute("INSERT OR IGNORE INTO employee_availability (employee_id, updated_at) VALUES (?, ?)", (cur.lastrowid, now))
+            try:
+                conn.execute("INSERT OR IGNORE INTO employee_availability (employee_id, updated_at) VALUES (?, ?)", (cur.lastrowid, now))
+            except sqlite3.OperationalError:
+                pass
             self._write_audit(conn, actor_username, "EMP_CREATE", "employee", cur.lastrowid, f"{pos_nr} {nachname}, {vorname}", "Mitarbeiter angelegt")
         return True, f"Mitarbeiter '{nachname}, {vorname}' angelegt."
 
@@ -577,6 +580,71 @@ class DatabaseRepository:
             conn.execute("DELETE FROM employees WHERE id = ?", (emp_id,))
             self._write_audit(conn, actor_username, "EMP_DELETE", "employee", emp_id, f"{old['pos_nr']} {old['nachname']}, {old['vorname']}", "Mitarbeiter gelöscht", dict(old))
         return True, "Mitarbeiter gelöscht."
+
+    def list_employee_availabilities(self, location_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+        emps = self.list_employees(include_inactive=False, location_filter=location_filter)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        out: List[Dict[str, Any]] = []
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='employee_availability'").fetchone() is not None
+            for e in emps:
+                row_dict: Dict[str, Any] = {
+                    "employee_id": e["id"],
+                    "pos_nr": e.get("pos_nr") or "",
+                    "nachname": e.get("nachname") or "",
+                    "vorname": e.get("vorname") or "",
+                    "location_name": e.get("location_name") or "",
+                    "default_bereich": e.get("default_bereich") or "",
+                    "earliest_start": "",
+                    "latest_end": "",
+                    "medical_notes": "",
+                    "assigned_serial": "",
+                }
+                for d in ["mo", "di", "mi", "do", "fr", "sa", "so"]:
+                    for s in ["f", "s", "n"]:
+                        row_dict[f"{d}_{s}"] = 1
+                if has_tbl:
+                    conn.execute("INSERT OR IGNORE INTO employee_availability (employee_id, updated_at) VALUES (?, ?)", (e["id"], now))
+                    av = conn.execute("SELECT * FROM employee_availability WHERE employee_id = ?", (e["id"],)).fetchone()
+                    if av:
+                        for k in av.keys():
+                            if k != "employee_id":
+                                row_dict[k] = av[k]
+                out.append(row_dict)
+        return out
+
+    def save_employee_availability(self, actor_username: str, employee_id: int, data: Dict[str, Any]) -> Tuple[bool, str]:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cols = [
+            "mo_f", "mo_s", "mo_n",
+            "di_f", "di_s", "di_n",
+            "mi_f", "mi_s", "mi_n",
+            "do_f", "do_s", "do_n",
+            "fr_f", "fr_s", "fr_n",
+            "sa_f", "sa_s", "sa_n",
+            "so_f", "so_s", "so_n",
+            "earliest_start", "latest_end", "medical_notes", "assigned_serial",
+        ]
+        vals = []
+        for c in cols:
+            if c in ("earliest_start", "latest_end", "medical_notes", "assigned_serial"):
+                vals.append(str(data.get(c) or "").strip())
+            else:
+                vals.append(1 if int(data.get(c, 1) or 0) else 0)
+        with self._connect() as conn:
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='employee_availability'").fetchone() is not None
+            if not has_tbl:
+                return False, "Tabelle employee_availability noch nicht vorhanden."
+            assignments = ", ".join(f"{c} = ?" for c in cols) + ", updated_at = ?"
+            conn.execute(
+                f"INSERT INTO employee_availability (employee_id, {', '.join(cols)}, updated_at) VALUES (?, {', '.join(['?']*len(cols))}, ?) "
+                f"ON CONFLICT(employee_id) DO UPDATE SET {assignments}",
+                [employee_id] + vals + [now] + vals + [now],
+            )
+            emp = conn.execute("SELECT pos_nr, nachname, vorname FROM employees WHERE id = ?", (employee_id,)).fetchone()
+            lbl = f"{emp['pos_nr']} {emp['nachname']}, {emp['vorname']}" if emp else f"MA #{employee_id}"
+            self._write_audit(conn, actor_username, "EMP_UPDATE", "employee_availability", employee_id, lbl, "Einsatzmatrix aktualisiert")
+        return True, "Einsatzmatrix gespeichert."
 
     def scan_clock_toggle(self, pos_nr: str, work_date: Optional[str] = None) -> Tuple[str, str]:
         emp = self.find_employee_by_pos_nr(pos_nr)
