@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QVBoxLayout,
+    QWidget,
 )
 
 from config import ABWESENHEITS_TYPEN, AVAILABLE_EXPORT_COLUMNS, DEFAULT_WEEKDAY_WINDOWS, ROLE_LABELS, WEEKDAY_DEFS

@@ -909,6 +909,7 @@ class CompatibilityMatrixTabWidget(QWidget):
         self._all_emps = []
         self._filtered_emps = []
         self._pairs = {}
+        self._dirty_pairs = set()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 10)
@@ -950,6 +951,7 @@ class CompatibilityMatrixTabWidget(QWidget):
     def load_matrix(self, employees, departments, pair_states):
         self._all_emps = list(employees or [])
         self._pairs = {}
+        self._dirty_pairs = set()
         for k, v in (pair_states or {}).items():
             if isinstance(k, tuple) and len(k) == 2:
                 self._pairs[self._pair_key(int(k[0]), int(k[1]))] = dict(v)
@@ -1018,23 +1020,31 @@ class CompatibilityMatrixTabWidget(QWidget):
         next_st = self.CYCLE_ORDER[(self.CYCLE_ORDER.index(cur_st) + 1) % len(self.CYCLE_ORDER)]
         reason_txt = self.reason_edit.text().strip() or cur.get("reason") or ""
         self._pairs[pkey] = {"state": next_st, "reason": reason_txt, "a_id": pkey[0], "b_id": pkey[1]}
+        self._dirty_pairs.add(pkey)
         self._rebuild_grid()
 
     def _emit_save(self) -> None:
         if not self._on_save_cell_cb:
             return
+        reason_override = self.reason_edit.text().strip()
         rows = sorted({idx.row() for idx in self.matrix_table.selectedIndexes()})
         cols = sorted({idx.column() for idx in self.matrix_table.selectedIndexes()})
         if rows and cols and not (len(rows) == 1 and len(cols) == 1 and rows[0] == cols[0]):
             r, c = rows[0], cols[0]
-            if r != c:
+            if r != c and r < len(self._filtered_emps) and c < len(self._filtered_emps):
                 a_id = int(self._filtered_emps[r]["id"])
                 b_id = int(self._filtered_emps[c]["id"])
                 pkey = self._pair_key(a_id, b_id)
                 info = self._pairs.get(pkey, {"state": "ok", "reason": ""})
-                info["reason"] = self.reason_edit.text().strip()
+                if reason_override:
+                    info["reason"] = reason_override
                 self._pairs[pkey] = info
+                self._dirty_pairs.discard(pkey)
                 self._on_save_cell_cb(pkey[0], pkey[1], info.get("state", "ok"), info.get("reason", ""))
                 return
-        for (a_id, b_id), info in self._pairs.items():
-            self._on_save_cell_cb(a_id, b_id, info.get("state", "ok"), info.get("reason", ""))
+        for pkey in list(self._dirty_pairs):
+            info = self._pairs.get(pkey, {"state": "ok", "reason": ""})
+            if reason_override:
+                info["reason"] = reason_override
+            self._dirty_pairs.discard(pkey)
+            self._on_save_cell_cb(pkey[0], pkey[1], info.get("state", "ok"), info.get("reason", ""))

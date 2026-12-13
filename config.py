@@ -362,3 +362,37 @@ DEFAULT_WEEKDAY_WINDOWS: Dict[str, Dict[str, Any]] = {
     key: {"enabled": True, "from": "00:00", "to": "24:00"}
     for key, _ in WEEKDAY_DEFS
 }
+
+def get_db_backend_config_file() -> str:
+    return resolve_portable_path("db_backend.json")
+
+
+def load_db_backend_config() -> Dict[str, Any]:
+    cfg_file = get_db_backend_config_file()
+    cfg: Dict[str, Any] = {
+        "backend": "sqlite",
+        "host": "localhost",
+        "port": 5432,
+        "dbname": "zeiterfassung",
+        "user": "postgres",
+        "password": "",
+        "sslmode": "prefer",
+    }
+    if os.path.exists(cfg_file):
+        try:
+            with open(cfg_file, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+        except Exception:
+            pass
+    return cfg
+
+
+def save_db_backend_config(cfg: Dict[str, Any]) -> str:
+    cfg_file = get_db_backend_config_file()
+    payload = load_db_backend_config()
+    payload.update(cfg or {})
+    with open(cfg_file, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    return cfg_file

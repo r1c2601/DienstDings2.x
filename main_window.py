@@ -813,11 +813,23 @@ class MainWindow(QMainWindow):
             )
             self._refresh_all()
 
-    def _on_edit_emp(self) -> None:
+    def _selected_emp_id(self) -> Optional[int]:
         rows = sorted({idx.row() for idx in self.emp_table.selectedIndexes()})
         if not rows:
+            return None
+        r = rows[0]
+        for c in range(self.emp_table.columnCount()):
+            it = self.emp_table.item(r, c)
+            if it is not None:
+                val = it.data(Qt.UserRole)
+                if val is not None:
+                    return int(val)
+        return None
+
+    def _on_edit_emp(self) -> None:
+        emp_id = self._selected_emp_id()
+        if emp_id is None:
             return
-        emp_id = self.emp_table.item(rows[0], 0).data(Qt.UserRole)
         emp = next((x for x in self.repo.list_employees(True) if x["id"] == emp_id), None)
         if not emp:
             return
@@ -851,10 +863,9 @@ class MainWindow(QMainWindow):
             self._refresh_all()
 
     def _on_del_emp(self) -> None:
-        rows = sorted({idx.row() for idx in self.emp_table.selectedIndexes()})
-        if not rows:
+        emp_id = self._selected_emp_id()
+        if emp_id is None:
             return
-        emp_id = self.emp_table.item(rows[0], 0).data(Qt.UserRole)
         if QMessageBox.question(self, "Löschen", "Mitarbeiter wirklich löschen?") == QMessageBox.Yes:
             self.repo.delete_employee(self._actor(), emp_id)
             self._refresh_all()
@@ -1014,6 +1025,7 @@ class MainWindow(QMainWindow):
             self.loc_filter_cb.addItems(self.repo.get_location_names())
             self.loc_filter_cb.blockSignals(False)
             self._load_areas_lists()
+            self._load_employees_table()
         else:
             QMessageBox.warning(self, "Standort", msg)
 
