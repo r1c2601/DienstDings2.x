@@ -1,24 +1,12 @@
 ====================================================================
-  ZEITERFASSUNG v1.4.3 - SQLITE-BETRIEB, AUTOPAUSE & BACKUP
+  STEMPELDINGS v2.0.0 - PORTABLER START & BUILD
 ====================================================================
 
-1. ZENTRALER DATENORDNER (LAUFWERK / UNC) MIT SICHEREM FALLBACK
-   - Unter "Einstellungen & Orte" den gewuenschten Ordnerpfad
-     eintragen oder waehlen und uebernehmen (Administrator-Recht).
-   - Bei nicht erreichbarem Netzlaufwerk faellt die App automatisch
-     auf den lokalen Ordner "data" zurueck.
+1. DIREKT STARTEN (PYTHON)
+   pip install -r requirements.txt
+   python main.py
 
-2. QR-SCAN, 30s-SPERRE & "IN KLAERUNG"
-   - 30-Sekunden-Doppelbuchungssperre pro Mitarbeiter.
-   - Kurzes akustisches Feedback bei jedem Scan.
-   - Offene Vortages-Stempelungen sowie 3./weitere Scans am selben
-     Tag werden dunkelrot mit weisser Schrift als "in Klaerung"
-     hervorgehoben.
-
-3. AUTOPAUSE, BRANDING, CSV-EXPORT & BACKUPS
-   - Konfigurierbare Autopause (> 6 Std. und > 9 Std.).
-   - Eigenes Firmenlogo und Titel unter "Einstellungen & Orte".
-   - CSV-Export-Composer mit anpassbaren Vorlagen (z. B. Disponic).
-   - Automatisches taegliches Backup in "backups/" mit gestaffelter
-     Aufbewahrung (14 Tage taeglich, 8 Wochen woechentlich,
-     6-12 Monate monatlich).
+2. MANUELLER BUILD (.GITHUB/WORKFLOWS/BUILD.YML)
+   Workflows sind strikt auf workflow_dispatch gestellt (kein Auto-Build
+   bei Push). Alle Laufzeitordner (data, backups, logs, templates,
+   exports) liegen direkt neben der EXE.

@@ -144,7 +144,8 @@ def resolve_portable_path(*parts: str) -> str:
     base = get_exe_dir()
     if not parts:
         return base
-    if os.path.isabs(parts[0]):
+    first = parts[0]
+    if os.path.isabs(first):
         return os.path.join(*parts)
     return os.path.join(base, *parts)
 

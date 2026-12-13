@@ -1,6 +1,15 @@
-from PySide6.QtCore import QDate
+import os
+from datetime import datetime
+from typing import Any, Dict, List
+
+from PySide6.QtCore import QDate, Qt
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QDateEdit,
+    QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -8,15 +17,37 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from config import APP_VERSION, get_default_backup_dir
+from config import (
+    APP_VERSION,
+    AUDIT_ACTION_LABELS,
+    GERMAN_STATES,
+    ROLE_LABELS,
+    get_default_backup_dir,
+    get_default_exports_dir,
+    load_header_config,
+    reset_header_config,
+    save_header_config,
+)
 from core_v2 import StempeldingsV2Kernel
-from database import DatabaseRepository
+from database import DatabaseRepository, format_hours_signed, format_minutes_as_hours
 from sound_util import play_scan_sound
+from ui_dialogs import (
+    AuthSessionManager,
+    BulkAbsenceDialog,
+    BulkClockOutDialog,
+    BulkShiftDialog,
+    CsvExportComposerDialog,
+    EditEntryDialog,
+    EmployeeDialog,
+)
 from ui_handover_v2 import HandoverModuleWidget
 from ui_v2_modules import FleetAndMatrixWidget
 
@@ -25,10 +56,11 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.repo = DatabaseRepository()
+        self.auth = AuthSessionManager(self.repo)
         self._run_startup_v2_db_check()
         self.repo.run_tiered_background_backup("system")
 
-        self.resize(1380, 860)
+        self.resize(1440, 900)
         self.setWindowTitle(f"{self.repo.get_app_title()} ({APP_VERSION})")
 
         root = QWidget()
@@ -38,35 +70,77 @@ class MainWindow(QMainWindow):
         main_layout.setSpacing(0)
 
         sidebar = QFrame()
-        sidebar.setFixedWidth(235)
-        sidebar.setStyleSheet("background-color: #F1F5F9; border-right: 1px solid #E2E8F0;")
+        sidebar.setFixedWidth(240)
+        sidebar.setStyleSheet("background-color: #F1F5F9; border-right: 1px solid #CBD5E1;")
         sb_layout = QVBoxLayout(sidebar)
-        sb_layout.setContentsMargins(14, 18, 14, 14)
+        sb_layout.setContentsMargins(12, 16, 12, 14)
         sb_layout.setSpacing(6)
 
-        brand = QLabel(f"{self.repo.get_app_title()} {APP_VERSION}")
-        brand.setStyleSheet("font-size: 16px; font-weight: 700; color: #1E3A8A; padding: 6px;")
-        sb_layout.addWidget(brand)
+        self.logo_lbl = QLabel()
+        self.logo_lbl.setAlignment(Qt.AlignCenter)
+        sb_layout.addWidget(self.logo_lbl)
+
+        self.brand_lbl = QLabel(f"{self.repo.get_app_title()}")
+        self.brand_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #1E3A8A; padding: 4px;")
+        self.brand_lbl.setAlignment(Qt.AlignCenter)
+        sb_layout.addWidget(self.brand_lbl)
+
+        ver_lbl = QLabel(APP_VERSION)
+        ver_lbl.setStyleSheet("font-size: 11px; color: #64748B;")
+        ver_lbl.setAlignment(Qt.AlignCenter)
+        sb_layout.addWidget(ver_lbl)
+
+        self.loc_filter_cb = QComboBox()
+        self.loc_filter_cb.addItem("Alle")
+        self.loc_filter_cb.addItems(self.repo.get_location_names())
+        self.loc_filter_cb.currentTextChanged.connect(self._refresh_all)
+        sb_layout.addWidget(QLabel("Standortfilter:"))
+        sb_layout.addWidget(self.loc_filter_cb)
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_daily_page())
+        self.stack.addWidget(self._build_month_page())
         self.handover_widget = HandoverModuleWidget(app_title=self.repo.get_app_title())
         self.stack.addWidget(self.handover_widget)
         self.fleet_widget = FleetAndMatrixWidget()
         self.stack.addWidget(self.fleet_widget)
+        self.stack.addWidget(self._build_employees_page())
+        self.stack.addWidget(self._build_areas_page())
+        self.stack.addWidget(self._build_settings_page())
+        self.stack.addWidget(self._build_audit_page())
 
-        for label, idx in [
+        nav_items = [
             ("Tageserfassung", 0),
-            ("Ausgabe / Rücknahme", 1),
-            ("Fuhrpark & Matrix (v2.0)", 2),
-        ]:
-            btn = QPushButton(label)
-            btn.clicked.connect(lambda checked=False, i=idx: self.stack.setCurrentIndex(i))
+            ("Monatsübersicht", 1),
+            ("Ausgabe / Rücknahme", 2),
+            ("Fuhrpark & Matrix", 3),
+            ("Mitarbeiter", 4),
+            ("Bereiche & Standorte", 5),
+            ("Einstellungen", 6),
+            ("Änderungsprotokoll", 7),
+        ]
+        for text, idx in nav_items:
+            btn = QPushButton(text)
+            btn.clicked.connect(lambda checked=False, i=idx: self._switch_page(i))
             sb_layout.addWidget(btn)
 
         sb_layout.addStretch()
+        self.session_lbl = QLabel("Nicht angemeldet")
+        self.session_lbl.setStyleSheet("font-size: 11px; color: #475569;")
+        sb_layout.addWidget(self.session_lbl)
+
+        btn_login = QPushButton("Anmelden / Abmelden")
+        btn_login.clicked.connect(self._toggle_auth)
+        sb_layout.addWidget(btn_login)
+
         main_layout.addWidget(sidebar)
         main_layout.addWidget(self.stack, 1)
+
+        if self.repo.startup_warning:
+            QMessageBox.warning(self, "Datenbank-Hinweis", self.repo.startup_warning)
+
+        self._apply_branding()
+        self._refresh_all()
 
     def _run_startup_v2_db_check(self) -> None:
         kernel = StempeldingsV2Kernel(self.repo.db_path)
@@ -80,11 +154,12 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Question)
         box.setWindowTitle("Datenbank-Aktualisierung für v2.0")
-        box.setText(
+        msg_body = (
             "Für den Start mit dem erweiterten Schema stehen Datenbank-Anpassungen an:\n\n"
             f"• {status.get('summary')}\n\n"
             "Empfohlen: Zuerst ein Backup anlegen und danach migrieren."
         )
+        box.setText(msg_body)
         btn_bm = box.addButton("Backup erstellen & aktualisieren", QMessageBox.AcceptRole)
         box.addButton("Ohne neues Backup fortfahren", QMessageBox.ActionRole)
         btn_cancel = box.addButton("Abbrechen", QMessageBox.RejectRole)
@@ -103,37 +178,565 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Migration fehlgeschlagen", m_msg)
             raise SystemExit(1)
 
+    def _apply_branding(self) -> None:
+        title = self.repo.get_app_title()
+        self.setWindowTitle(f"{title} ({APP_VERSION})")
+        self.brand_lbl.setText(title)
+        self.handover_widget.app_title = title
+        lp = self.repo.get_logo_path()
+        if lp and os.path.exists(lp):
+            pm = QPixmap(lp)
+            if not pm.isNull():
+                self.logo_lbl.setPixmap(pm.scaledToWidth(150, Qt.SmoothTransformation))
+                self.logo_lbl.show()
+                return
+        self.logo_lbl.clear()
+        self.logo_lbl.hide()
+
+    def _toggle_auth(self) -> None:
+        if self.auth.is_valid():
+            self.auth.logout()
+            self.session_lbl.setText("Abgemeldet")
+        else:
+            u = self.auth.require_auth(self, "Manuelle Anmeldung für Bearbeitungen und Exports.")
+            if u:
+                self.session_lbl.setText(f"{u['username']} ({ROLE_LABELS.get(u['role'], u['role'])})")
+
+    def _switch_page(self, idx: int) -> None:
+        self.stack.setCurrentIndex(idx)
+        self._refresh_all()
+
+    def _cur_loc(self) -> str:
+        return self.loc_filter_cb.currentText()
+
+    def _actor(self) -> str:
+        return self.auth.current_user["username"] if self.auth.current_user else "operator"
+
+    def _refresh_all(self) -> None:
+        if self.auth.is_valid():
+            u = self.auth.current_user
+            self.session_lbl.setText(f"{u['username']} ({ROLE_LABELS.get(u['role'], u['role'])})")
+        else:
+            self.session_lbl.setText("Nicht angemeldet")
+        self._load_daily_table()
+        self._load_month_table()
+        self._load_employees_table()
+        self._load_areas_lists()
+        self._load_settings_form()
+        self._load_audit_table()
+
     def _build_daily_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(20, 18, 20, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
 
         top = QHBoxLayout()
-        title = QLabel("Tageserfassung (QR-Scan & 30s-Sperre)")
-        title.setStyleSheet("font-size: 20px; font-weight: 700;")
-        top.addWidget(title)
+        lbl = QLabel("Tageserfassung")
+        lbl.setStyleSheet("font-size: 20px; font-weight: 700;")
+        top.addWidget(lbl)
+
         self.daily_date = QDateEdit(QDate.currentDate())
         self.daily_date.setCalendarPopup(True)
+        self.daily_date.dateChanged.connect(self._load_daily_table)
         top.addWidget(self.daily_date)
+
+        btn_shift = QPushButton("Dienst eintragen")
+        btn_shift.clicked.connect(self._on_bulk_shift)
+        btn_out = QPushButton("Ausstempeln")
+        btn_out.clicked.connect(self._on_bulk_clock_out)
+        btn_abs = QPushButton("Abwesenheit")
+        btn_abs.clicked.connect(self._on_bulk_absence)
+        btn_csv = QPushButton("CSV-Export (Composer)")
+        btn_csv.clicked.connect(self._on_export_csv)
+        top.addWidget(btn_shift)
+        top.addWidget(btn_out)
+        top.addWidget(btn_abs)
+        top.addWidget(btn_csv)
+        layout.addLayout(top)
+
+        self.qr_input = QLineEdit()
+        self.qr_input.setPlaceholderText("Personalnummer / QR-Code scannen (30s Doppelbuchungssperre aktiv)...")
+        self.qr_input.returnPressed.connect(self._on_qr_scan)
+        layout.addWidget(self.qr_input)
+
+        self.scan_feedback = QLabel("Bereit für Scan oder Auswahl in der Tabelle.")
+        self.scan_feedback.setStyleSheet("font-weight: 600; color: #1E293B;")
+        layout.addWidget(self.scan_feedback)
+
+        self.daily_table = QTableWidget(0, 9)
+        self.daily_table.setHorizontalHeaderLabels(["PNr", "Nachname", "Vorname", "Bereich", "Kommen", "Gehen", "Pause", "Netto", "Notiz"])
+        self.daily_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.daily_table.setSelectionMode(QTableWidget.ExtendedSelection)
+        self.daily_table.cellDoubleClicked.connect(lambda r, c: self._on_edit_selected_entry())
+        layout.addWidget(self.daily_table, 1)
+
+        act = QHBoxLayout()
+        btn_edit = QPushButton("Ausgewählte Buchung korrigieren")
+        btn_edit.clicked.connect(self._on_edit_selected_entry)
+        btn_del = QPushButton("Ausgewählte Buchung löschen")
+        btn_del.clicked.connect(self._on_delete_selected_entry)
+        act.addWidget(btn_edit)
+        act.addWidget(btn_del)
+        act.addStretch()
+        layout.addLayout(act)
+        return page
+
+    def _load_daily_table(self) -> None:
+        d_str = self.daily_date.date().toString("yyyy-MM-dd")
+        entries = self.repo.list_day_entries(d_str, location_filter=self._cur_loc())
+        self.daily_table.setRowCount(len(entries))
+        for r_idx, e in enumerate(entries):
+            vals = [
+                str(e.get("pos_nr") or ""),
+                str(e.get("nachname") or ""),
+                str(e.get("vorname") or ""),
+                str(e.get("bereich") or ""),
+                str(e.get("kommen") or ""),
+                str(e.get("gehen") or ""),
+                f"{int(e.get('pause_min') or 0)} Min",
+                str(e.get("absence_type") or format_minutes_as_hours(int(e.get("net_minutes") or 0))),
+                str(e.get("note") or ""),
+            ]
+            is_clar = int(e.get("needs_clarification") or 0) == 1
+            is_mod = int(e.get("is_modified") or 0) == 1
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                it.setData(Qt.UserRole, e["id"])
+                if is_clar:
+                    it.setBackground(QColor("#7F1D1D"))
+                    it.setForeground(QColor("#FFFFFF"))
+                elif is_mod:
+                    it.setBackground(QColor("#FEF08A"))
+                self.daily_table.setItem(r_idx, c_idx, it)
+        self.daily_table.resizeColumnsToContents()
+
+    def _on_qr_scan(self) -> None:
+        raw = self.qr_input.text().strip()
+        self.qr_input.clear()
+        if not raw:
+            return
+        st, msg = self.repo.scan_clock_toggle(raw, work_date=self.daily_date.date().toString("yyyy-MM-dd"))
+        play_scan_sound(st)
+        self.scan_feedback.setText(msg)
+        self._load_daily_table()
+
+    def _selected_employees_or_all(self) -> List[Dict[str, Any]]:
+        rows = sorted({idx.row() for idx in self.daily_table.selectedIndexes()})
+        all_emps = self.repo.list_employees(include_inactive=False, location_filter=self._cur_loc())
+        if not rows:
+            return all_emps
+        selected_pnrs = set()
+        for r in rows:
+            it = self.daily_table.item(r, 0)
+            if it:
+                selected_pnrs.add(it.text().strip())
+        matched = [e for e in all_emps if (e.get("pos_nr") or "").strip() in selected_pnrs]
+        return matched if matched else all_emps
+
+    def _on_bulk_shift(self) -> None:
+        emps = self._selected_employees_or_all()
+        if not emps:
+            QMessageBox.information(self, "Hinweis", "Keine aktiven Mitarbeiter vorhanden.")
+            return
+        dlg = BulkShiftDialog(len(emps), self.repo.get_department_names(), default_bereich=emps[0].get("default_bereich") or "", parent=self)
+        if dlg.exec() == BulkShiftDialog.Accepted:
+            d_str = self.daily_date.date().toString("yyyy-MM-dd")
+            for e in emps:
+                self.repo.create_shift_entry(
+                    self._actor(),
+                    e["id"],
+                    d_str,
+                    dlg.bereich_cb.currentText(),
+                    dlg.kommen_edit.text().strip(),
+                    dlg.gehen_edit.text().strip(),
+                    dlg.pause_spin.value(),
+                    dlg.note_edit.text().strip(),
+                )
+            self._load_daily_table()
+
+    def _on_bulk_clock_out(self) -> None:
+        d_str = self.daily_date.date().toString("yyyy-MM-dd")
+        open_entries = [x for x in self.repo.list_day_entries(d_str, location_filter=self._cur_loc()) if x.get("entry_type") == "SHIFT" and not (x.get("gehen") or "").strip()]
+        if not open_entries:
+            QMessageBox.information(self, "Hinweis", "Keine offenen Dienste an diesem Tag gefunden.")
+            return
+        dlg = BulkClockOutDialog(len(open_entries), datetime.now().strftime("%H:%M"), parent=self)
+        if dlg.exec() == BulkClockOutDialog.Accepted:
+            for oe in open_entries:
+                self.repo.clock_out_shift_entry(self._actor(), oe["id"], dlg.gehen_edit.text().strip(), dlg.pause_spin.value())
+            self._load_daily_table()
+
+    def _on_bulk_absence(self) -> None:
+        emps = self._selected_employees_or_all()
+        if not emps:
+            return
+        dlg = BulkAbsenceDialog(len(emps), self.daily_date.date(), parent=self)
+        if dlg.exec() == BulkAbsenceDialog.Accepted:
+            for e in emps:
+                self.repo.upsert_absence_range(
+                    self._actor(),
+                    e["id"],
+                    dlg.date_from.date().toString("yyyy-MM-dd"),
+                    dlg.date_to.date().toString("yyyy-MM-dd"),
+                    dlg.type_cb.currentText(),
+                    skip_weekends=dlg.skip_weekends_chk.isChecked(),
+                    note=dlg.note_edit.text().strip(),
+                )
+            self._load_daily_table()
+
+    def _on_edit_selected_entry(self) -> None:
+        rows = sorted({idx.row() for idx in self.daily_table.selectedIndexes()})
+        if not rows:
+            return
+        it = self.daily_table.item(rows[0], 0)
+        entry_id = it.data(Qt.UserRole) if it else None
+        if not entry_id:
+            return
+        d_str = self.daily_date.date().toString("yyyy-MM-dd")
+        entry = next((x for x in self.repo.list_day_entries(d_str) if x["id"] == entry_id), None)
+        if not entry:
+            return
+        dlg = EditEntryDialog(entry, self.repo.get_department_names(), parent=self)
+        if dlg.exec() == EditEntryDialog.Accepted:
+            self.repo.update_entry(
+                self._actor(),
+                entry_id,
+                {
+                    "entry_type": dlg.type_cb.currentData(),
+                    "bereich": dlg.bereich_cb.currentText(),
+                    "kommen": dlg.kommen_edit.text().strip(),
+                    "gehen": dlg.gehen_edit.text().strip(),
+                    "pause_min": dlg.pause_spin.value(),
+                    "absence_type": dlg.absence_cb.currentText(),
+                    "note": dlg.note_edit.text().strip(),
+                    "clear_clarification": dlg.clear_clar_chk.isChecked(),
+                },
+            )
+            self._load_daily_table()
+
+    def _on_delete_selected_entry(self) -> None:
+        rows = sorted({idx.row() for idx in self.daily_table.selectedIndexes()})
+        if not rows:
+            return
+        it = self.daily_table.item(rows[0], 0)
+        entry_id = it.data(Qt.UserRole) if it else None
+        if not entry_id:
+            return
+        if QMessageBox.question(self, "Löschen", "Ausgewählte Buchung wirklich löschen?") == QMessageBox.Yes:
+            self.repo.delete_entry(self._actor(), entry_id)
+            self._load_daily_table()
+
+    def _on_export_csv(self) -> None:
+        dlg = CsvExportComposerDialog(self.repo, self._actor(), parent=self)
+        if dlg.exec() == CsvExportComposerDialog.Accepted:
+            tpl = dlg.current_template()
+            exp_dir = get_default_exports_dir()
+            os.makedirs(exp_dir, exist_ok=True)
+            out_path, _ = QFileDialog.getSaveFileName(self, "CSV speichern", os.path.join(exp_dir, "export.csv"), "CSV (*.csv)")
+            if out_path:
+                ok, msg = self.repo.export_composer_csv(
+                    out_path,
+                    tpl,
+                    work_date=self.daily_date.date().toString("yyyy-MM-dd"),
+                    year=self.month_year.value(),
+                    month=self.month_num.value(),
+                    location_filter=self._cur_loc(),
+                )
+                (QMessageBox.information if ok else QMessageBox.warning)(self, "CSV-Export", msg)
+
+    def _build_month_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        lbl = QLabel("Monatsübersicht")
+        lbl.setStyleSheet("font-size: 20px; font-weight: 700;")
+        top.addWidget(lbl)
+        self.month_year = QSpinBox()
+        self.month_year.setRange(2020, 2099)
+        self.month_year.setValue(datetime.now().year)
+        self.month_year.valueChanged.connect(self._load_month_table)
+        self.month_num = QSpinBox()
+        self.month_num.setRange(1, 12)
+        self.month_num.setValue(datetime.now().month)
+        self.month_num.valueChanged.connect(self._load_month_table)
+        top.addWidget(QLabel("Jahr:"))
+        top.addWidget(self.month_year)
+        top.addWidget(QLabel("Monat:"))
+        top.addWidget(self.month_num)
         top.addStretch()
         layout.addLayout(top)
 
-        self.qr_scan_input = QLineEdit()
-        self.qr_scan_input.setPlaceholderText("Personalnummer / QR-Code scannen (Enter)...")
-        self.qr_scan_input.returnPressed.connect(self._on_scan)
-        layout.addWidget(self.qr_scan_input)
+        self.month_table = QTableWidget(0, 5)
+        self.month_table.setHorizontalHeaderLabels(["PNr", "Mitarbeiter", "Ist", "Soll", "Saldo"])
+        layout.addWidget(self.month_table, 1)
+        return page
 
-        self.scan_status = QLabel("Scanner bereit.")
-        layout.addWidget(self.scan_status)
+    def _load_month_table(self) -> None:
+        if not hasattr(self, "month_table"):
+            return
+        ov = self.repo.get_month_overview(self.month_year.value(), self.month_num.value(), location_filter=self._cur_loc())
+        self.month_table.setRowCount(len(ov))
+        for r_idx, item in enumerate(ov):
+            emp = item["employee"]
+            ist_str = format_minutes_as_hours(item["total_minutes"])
+            soll_str = format_hours_signed(item["soll_hours"]).lstrip("+")
+            saldo_str = format_hours_signed(item["diff_hours"])
+            for c_idx, txt in enumerate([str(emp.get("pos_nr") or ""), f"{emp.get('nachname')}, {emp.get('vorname')}", ist_str, soll_str, saldo_str]):
+                self.month_table.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+        self.month_table.resizeColumnsToContents()
+
+    def _build_employees_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        lbl = QLabel("Mitarbeiter")
+        lbl.setStyleSheet("font-size: 20px; font-weight: 700;")
+        top.addWidget(lbl)
+        btn_add = QPushButton("Mitarbeiter anlegen")
+        btn_add.clicked.connect(self._on_add_emp)
+        btn_edit = QPushButton("Bearbeiten")
+        btn_edit.clicked.connect(self._on_edit_emp)
+        btn_del = QPushButton("Löschen")
+        btn_del.clicked.connect(self._on_del_emp)
+        top.addWidget(btn_add)
+        top.addWidget(btn_edit)
+        top.addWidget(btn_del)
+        top.addStretch()
+        layout.addLayout(top)
+
+        self.emp_table = QTableWidget(0, 6)
+        self.emp_table.setHorizontalHeaderLabels(["PNr", "Nachname", "Vorname", "Wochenstd.", "Bereich", "Standort"])
+        layout.addWidget(self.emp_table, 1)
+        return page
+
+    def _load_employees_table(self) -> None:
+        if not hasattr(self, "emp_table"):
+            return
+        emps = self.repo.list_employees(include_inactive=True, location_filter=self._cur_loc())
+        self.emp_table.setRowCount(len(emps))
+        for r_idx, e in enumerate(emps):
+            vals = [str(e.get("pos_nr") or ""), str(e.get("nachname") or ""), str(e.get("vorname") or ""), str(e.get("wochenstunden") or 40.0), str(e.get("default_bereich") or ""), str(e.get("location_name") or "")]
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                it.setData(Qt.UserRole, e["id"])
+                self.emp_table.setItem(r_idx, c_idx, it)
+        self.emp_table.resizeColumnsToContents()
+
+    def _on_add_emp(self) -> None:
+        dlg = EmployeeDialog(self.repo.get_department_names(), standorte=self.repo.get_location_names(), parent=self)
+        if dlg.exec() == EmployeeDialog.Accepted:
+            self.repo.create_employee(
+                self._actor(),
+                {
+                    "pos_nr": dlg.pos_edit.text(),
+                    "nachname": dlg.nachname_edit.text(),
+                    "vorname": dlg.vorname_edit.text(),
+                    "wochenstunden": dlg.wstd_spin.value(),
+                    "abwesenheitsstunden": dlg.astd_spin.value(),
+                    "default_bereich": dlg.bereich_cb.currentText(),
+                    "location_name": dlg.loc_cb.currentText(),
+                },
+            )
+            self._load_employees_table()
+
+    def _on_edit_emp(self) -> None:
+        rows = sorted({idx.row() for idx in self.emp_table.selectedIndexes()})
+        if not rows:
+            return
+        emp_id = self.emp_table.item(rows[0], 0).data(Qt.UserRole)
+        emp = next((x for x in self.repo.list_employees(True) if x["id"] == emp_id), None)
+        if not emp:
+            return
+        dlg = EmployeeDialog(self.repo.get_department_names(), standorte=self.repo.get_location_names(), emp=emp, parent=self)
+        if dlg.exec() == EmployeeDialog.Accepted:
+            self.repo.update_employee(
+                self._actor(),
+                emp_id,
+                {
+                    "pos_nr": dlg.pos_edit.text(),
+                    "nachname": dlg.nachname_edit.text(),
+                    "vorname": dlg.vorname_edit.text(),
+                    "wochenstunden": dlg.wstd_spin.value(),
+                    "abwesenheitsstunden": dlg.astd_spin.value(),
+                    "default_bereich": dlg.bereich_cb.currentText(),
+                    "location_name": dlg.loc_cb.currentText(),
+                    "is_active": emp["is_active"],
+                },
+            )
+            self._load_employees_table()
+
+    def _on_del_emp(self) -> None:
+        rows = sorted({idx.row() for idx in self.emp_table.selectedIndexes()})
+        if not rows:
+            return
+        emp_id = self.emp_table.item(rows[0], 0).data(Qt.UserRole)
+        if QMessageBox.question(self, "Löschen", "Mitarbeiter wirklich löschen?") == QMessageBox.Yes:
+            self.repo.delete_employee(self._actor(), emp_id)
+            self._load_employees_table()
+
+    def _build_areas_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel("Bereiche & Standorte"))
+
+        row = QHBoxLayout()
+        self.new_dept_edit = QLineEdit()
+        self.new_dept_edit.setPlaceholderText("Neuer Bereich...")
+        btn_d = QPushButton("Bereich hinzufügen")
+        btn_d.clicked.connect(self._on_add_dept)
+        row.addWidget(self.new_dept_edit)
+        row.addWidget(btn_d)
+        layout.addLayout(row)
+
+        row2 = QHBoxLayout()
+        self.new_loc_edit = QLineEdit()
+        self.new_loc_edit.setPlaceholderText("Neuer Standort...")
+        self.new_loc_state = QComboBox()
+        self.new_loc_state.addItems(GERMAN_STATES)
+        self.new_loc_state.setCurrentText("Sachsen")
+        btn_l = QPushButton("Standort hinzufügen")
+        btn_l.clicked.connect(self._on_add_loc)
+        row2.addWidget(self.new_loc_edit)
+        row2.addWidget(self.new_loc_state)
+        row2.addWidget(btn_l)
+        layout.addLayout(row2)
+
+        self.areas_info = QLabel("")
+        layout.addWidget(self.areas_info)
         layout.addStretch()
         return page
 
-    def _on_scan(self) -> None:
-        raw = self.qr_scan_input.text().strip()
-        self.qr_scan_input.clear()
-        if not raw:
+    def _load_areas_lists(self) -> None:
+        if not hasattr(self, "areas_info"):
             return
-        status, msg = self.repo.scan_clock_toggle(raw, work_date=self.daily_date.date().toString("yyyy-MM-dd"))
-        play_scan_sound(status)
-        self.scan_status.setText(msg)
+        depts = ", ".join(self.repo.get_department_names())
+        locs = ", ".join(f"{x['name']} ({x['bundesland']})" for x in self.repo.list_locations())
+        self.areas_info.setText(f"Bereiche: {depts}\nStandorte: {locs}")
+
+    def _on_add_dept(self) -> None:
+        ok, msg = self.repo.create_department(self._actor(), self.new_dept_edit.text())
+        if ok:
+            self.new_dept_edit.clear()
+            self._load_areas_lists()
+        else:
+            QMessageBox.warning(self, "Bereich", msg)
+
+    def _on_add_loc(self) -> None:
+        ok, msg = self.repo.create_location(self._actor(), self.new_loc_edit.text(), self.new_loc_state.currentText())
+        if ok:
+            self.new_loc_edit.clear()
+            self.loc_filter_cb.clear()
+            self.loc_filter_cb.addItem("Alle")
+            self.loc_filter_cb.addItems(self.repo.get_location_names())
+            self._load_areas_lists()
+        else:
+            QMessageBox.warning(self, "Standort", msg)
+
+    def _build_settings_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel("Einstellungen"))
+
+        form = QFormLayout()
+        self.title_edit = QLineEdit()
+        self.logo_edit = QLineEdit()
+        btn_logo = QPushButton("Logo wählen...")
+        btn_logo.clicked.connect(self._choose_logo)
+        logo_row = QHBoxLayout()
+        logo_row.addWidget(self.logo_edit, 1)
+        logo_row.addWidget(btn_logo)
+
+        self.ap_enabled = QCheckBox("Autopause aktiv (>6h = 30 Min, >9h = 45 Min)")
+        self.ap_over6_pause = QSpinBox()
+        self.ap_over6_pause.setRange(0, 180)
+        self.ap_over6_pause.setSuffix(" Min")
+        self.ap_over9_pause = QSpinBox()
+        self.ap_over9_pause.setRange(0, 240)
+        self.ap_over9_pause.setSuffix(" Min")
+
+        form.addRow("Anwendungstitel:", self.title_edit)
+        form.addRow("Firmenlogo:", logo_row)
+        form.addRow("", self.ap_enabled)
+        form.addRow("Pause ab >6h:", self.ap_over6_pause)
+        form.addRow("Pause ab >9h:", self.ap_over9_pause)
+        layout.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_save = QPushButton("Einstellungen speichern")
+        btn_save.clicked.connect(self._save_settings)
+        btn_bak = QPushButton("Sofort-Backup erstellen")
+        btn_bak.clicked.connect(self._do_manual_backup)
+        btn_reset_hdr = QPushButton("Spaltenköpfe zurücksetzen")
+        btn_reset_hdr.clicked.connect(lambda: (reset_header_config(), QMessageBox.information(self, "Spaltenköpfe", "Zurückgesetzt.")))
+        btn_row.addWidget(btn_save)
+        btn_row.addWidget(btn_bak)
+        btn_row.addWidget(btn_reset_hdr)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+        layout.addStretch()
+        return page
+
+    def _load_settings_form(self) -> None:
+        if not hasattr(self, "title_edit"):
+            return
+        self.title_edit.setText(self.repo.get_app_title())
+        self.logo_edit.setText(self.repo.get_logo_path())
+        ap = self.repo.get_autopause_rules()
+        self.ap_enabled.setChecked(bool(ap.get("enabled", True)))
+        self.ap_over6_pause.setValue(int(ap.get("over_6h_pause_min", 30)))
+        self.ap_over9_pause.setValue(int(ap.get("over_9h_pause_min", 45)))
+
+    def _choose_logo(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "Logo auswählen", "", "Bilder (*.png *.jpg *.jpeg *.bmp)")
+        if p:
+            self.logo_edit.setText(p)
+
+    def _save_settings(self) -> None:
+        self.repo.set_app_title(self._actor(), self.title_edit.text())
+        self.repo.set_logo_path(self._actor(), self.logo_edit.text())
+        ap = self.repo.get_autopause_rules()
+        ap["enabled"] = self.ap_enabled.isChecked()
+        ap["over_6h_pause_min"] = self.ap_over6_pause.value()
+        ap["over_9h_pause_min"] = self.ap_over9_pause.value()
+        self.repo.save_autopause_rules(self._actor(), ap)
+        save_header_config(load_header_config())
+        self._apply_branding()
+        QMessageBox.information(self, "Gespeichert", "Einstellungen gespeichert.")
+
+    def _do_manual_backup(self) -> None:
+        ok, msg = self.repo.create_manual_backup(self._actor(), get_default_backup_dir())
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Backup", msg)
+
+    def _build_audit_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel("Änderungsprotokoll (Audit-Log)"))
+        self.audit_table = QTableWidget(0, 5)
+        self.audit_table.setHorizontalHeaderLabels(["Zeitpunkt", "Benutzer", "Aktion", "Ziel", "Details"])
+        layout.addWidget(self.audit_table, 1)
+        return page
+
+    def _load_audit_table(self) -> None:
+        if not hasattr(self, "audit_table"):
+            return
+        logs = self.repo.list_audit_logs(250)
+        self.audit_table.setRowCount(len(logs))
+        for r_idx, row in enumerate(logs):
+            act_lbl = AUDIT_ACTION_LABELS.get(row.get("action") or "", row.get("action") or "")
+            vals = [str(row.get("timestamp") or ""), str(row.get("username") or ""), act_lbl, str(row.get("target_label") or ""), str(row.get("diff_summary") or "")]
+            for c_idx, txt in enumerate(vals):
+                self.audit_table.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+        self.audit_table.resizeColumnsToContents()
