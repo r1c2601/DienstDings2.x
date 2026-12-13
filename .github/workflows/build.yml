@@ -41,7 +41,7 @@ jobs:
       - name: Fertige Windows-App als Artifact bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: Stempeldings_v2.0_Windows
+          name: Stempeldings_v2.2.3_Windows
           path: dist/Stempeldings/
           retention-days: 30
 
@@ -78,6 +78,6 @@ jobs:
       - name: Fertige Linux-App als Artifact bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: Stempeldings_v2.0_Linux
+          name: Stempeldings_v2.2.3_Linux
           path: dist/Stempeldings/
           retention-days: 30
