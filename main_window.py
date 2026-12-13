@@ -35,8 +35,10 @@ from config import (
     get_default_backup_dir,
     get_default_exports_dir,
     load_header_config,
+    load_table_layout_config,
     reset_header_config,
     save_header_config,
+    save_table_layout_config,
 )
 from core_v2 import StempeldingsV2Kernel
 from database import DatabaseRepository, format_hours_signed, format_minutes_as_hours
@@ -193,7 +195,7 @@ class MainWindow(QMainWindow):
 
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Question)
-        box.setWindowTitle("Datenbank-Aktualisierung für v2.0")
+        box.setWindowTitle("Datenbank-Aktualisierung")
         msg_body = (
             "Für den Start mit dem erweiterten Schema stehen Datenbank-Anpassungen an:\n\n"
             f"• {status.get('summary')}\n\n"
@@ -680,6 +682,11 @@ class MainWindow(QMainWindow):
         lbl = QLabel("Personalstammdaten")
         lbl.setStyleSheet("font-size: 20px; font-weight: 700;")
         top.addWidget(lbl)
+        self.emp_bereich_cb = QComboBox()
+        self.emp_bereich_cb.addItem("Alle")
+        self.emp_bereich_cb.currentTextChanged.connect(lambda _t: self._load_employees_table())
+        top.addWidget(QLabel("Bereich:"))
+        top.addWidget(self.emp_bereich_cb)
         btn_add = QPushButton("Mitarbeiter anlegen")
         btn_add.clicked.connect(self._on_add_emp)
         btn_edit = QPushButton("Bearbeiten")
@@ -702,13 +709,56 @@ class MainWindow(QMainWindow):
         self.emp_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.emp_table.setSelectionMode(QTableWidget.ExtendedSelection)
         self.emp_table.setHorizontalHeaderLabels(["PNr", "Seriennummer PSA", "Nachname", "Vorname", "Wochenstd.", "Bereich", "Unterabteilung", "Standort"])
+        self._setup_persistent_table_header(self.emp_table, "employees_table", [80, 145, 145, 130, 100, 155, 140, 130])
         layout.addWidget(self.emp_table, 1)
         return page
+
+    def _setup_persistent_table_header(self, tbl: QTableWidget, table_key: str, default_widths: List[int]) -> None:
+        hdr = tbl.horizontalHeader()
+        hdr.setSectionsMovable(True)
+        hdr.setStretchLastSection(False)
+        for i, w in enumerate(default_widths):
+            if i < tbl.columnCount():
+                tbl.setColumnWidth(i, w)
+        saved = (load_table_layout_config() or {}).get(table_key) or {}
+        widths = saved.get("widths") or []
+        for i, w in enumerate(widths):
+            if i < tbl.columnCount() and int(w) >= 40:
+                tbl.setColumnWidth(i, int(w))
+        visual_order = saved.get("visual_order") or []
+        for vis_idx, log_idx in enumerate(visual_order):
+            if 0 <= int(log_idx) < tbl.columnCount() and 0 <= int(vis_idx) < tbl.columnCount():
+                cur_vis = hdr.visualIndex(int(log_idx))
+                if cur_vis != int(vis_idx):
+                    hdr.moveSection(cur_vis, int(vis_idx))
+
+        def _persist() -> None:
+            all_cfg = load_table_layout_config() or {}
+            all_cfg[table_key] = {
+                "widths": [tbl.columnWidth(c) for c in range(tbl.columnCount())],
+                "visual_order": [hdr.logicalIndex(v) for v in range(tbl.columnCount())],
+            }
+            save_table_layout_config(all_cfg)
+
+        hdr.sectionResized.connect(lambda _c, _o, _n: _persist())
+        hdr.sectionMoved.connect(lambda _l, _o, _n: _persist())
 
     def _load_employees_table(self) -> None:
         if not hasattr(self, "emp_table"):
             return
+        if hasattr(self, "emp_bereich_cb"):
+            cur_b = self.emp_bereich_cb.currentText() or "Alle"
+            opts = ["Alle"] + self.repo.get_department_names()
+            self.emp_bereich_cb.blockSignals(True)
+            self.emp_bereich_cb.clear()
+            self.emp_bereich_cb.addItems(opts)
+            if cur_b in opts:
+                self.emp_bereich_cb.setCurrentText(cur_b)
+            self.emp_bereich_cb.blockSignals(False)
+        sel_bereich = self.emp_bereich_cb.currentText() if hasattr(self, "emp_bereich_cb") else "Alle"
         emps = self.repo.list_employees(include_inactive=True, location_filter=self._cur_loc())
+        if sel_bereich and sel_bereich != "Alle":
+            emps = [e for e in emps if (e.get("default_bereich") or "").strip() == sel_bereich]
         self.emp_table.setRowCount(len(emps))
         for r_idx, e in enumerate(emps):
             vals = [str(e.get("pos_nr") or ""), str(e.get("psa_serial") or ""), str(e.get("nachname") or ""), str(e.get("vorname") or ""), str(e.get("wochenstunden") or 40.0), str(e.get("default_bereich") or ""), str(e.get("default_subdept") or ""), str(e.get("location_name") or "")]
@@ -716,9 +766,6 @@ class MainWindow(QMainWindow):
                 it = QTableWidgetItem(txt)
                 it.setData(Qt.UserRole, e["id"])
                 self.emp_table.setItem(r_idx, c_idx, it)
-        self.emp_table.resizeColumnsToContents()
-        for col_i in range(self.emp_table.columnCount()):
-            self.emp_table.setColumnWidth(col_i, max(125, self.emp_table.columnWidth(col_i) + 18))
 
     def _load_matrix_tab(self) -> None:
         if not hasattr(self, "matrix_tab"):

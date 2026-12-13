@@ -1066,7 +1066,7 @@ class PlanningV2WorkbenchWidget(QWidget):
         layout.setContentsMargins(14, 12, 14, 10)
         layout.setSpacing(8)
 
-        title = QLabel("Dienst- & Urlaubsplanung (v2.2.0)")
+        title = QLabel("Dienst- & Urlaubsplanung")
         title.setStyleSheet("font-size: 20px; font-weight: 700;")
         layout.addWidget(title)
 
@@ -1102,8 +1102,13 @@ class PlanningV2WorkbenchWidget(QWidget):
         v.addLayout(top)
 
         self.ub_table = QTableWidget(1, 7)
-        self.ub_table.setMaximumHeight(82)
+        self.ub_table.setMaximumHeight(86)
+        self.ub_table.cellClicked.connect(self._on_ub_day_clicked)
+        self.ub_detail_lbl = QLabel("Klick auf einen Tageswert (z. B. 3/1..3 oder UB) zeigt die zugeordneten Personen.")
+        self.ub_detail_lbl.setWordWrap(True)
+        self.ub_detail_lbl.setStyleSheet("color: #334155; font-size: 12px; font-weight: 600;")
         v.addWidget(self.ub_table)
+        v.addWidget(self.ub_detail_lbl)
 
         self.prop_table = QTableWidget(0, 6)
         self.prop_table.setHorizontalHeaderLabels(["Datum", "Schicht", "Personal-Nr.", "Mitarbeiter", "Zeitfenster", "Status / Hinweis"])
@@ -1284,7 +1289,8 @@ class PlanningV2WorkbenchWidget(QWidget):
             location_filter=self.get_loc_cb(),
         )
         self._last_proposals = list(res.get("proposals") or [])
-        sums = res.get("day_summaries") or []
+        self._last_day_summaries = list(res.get("day_summaries") or [])
+        sums = self._last_day_summaries
         self.ub_table.setHorizontalHeaderLabels([s["date"] for s in sums])
         for c_i, s in enumerate(sums):
             it = QTableWidgetItem(s["label"])
@@ -1315,6 +1321,41 @@ class PlanningV2WorkbenchWidget(QWidget):
                     it.setForeground(QColor("#713F12"))
                 self.prop_table.setItem(r_i, c_i, it)
         self.prop_table.resizeColumnsToContents()
+
+
+    def _on_ub_day_clicked(self, _row: int, col: int) -> None:
+        sums = getattr(self, "_last_day_summaries", []) or []
+        if col < 0 or col >= len(sums):
+            return
+        s = sums[col]
+        ds = str(s.get("date") or "")
+        scode = str(s.get("shift_code") or "")
+        ber = self.wk_bereich_cb.currentText() or "Alle"
+        saved = [
+            r for r in self.repo.list_shift_plan_entries(ds, shift_band=scode, location_filter=self.get_loc_cb())
+            if ber == "Alle" or (r.get("bereich") or "") == ber
+        ]
+        proposed = [p for p in (self._last_proposals or []) if str(p.get("plan_date") or "") == ds]
+
+        lines: List[str] = []
+        for r in saved:
+            nm = f"{r.get('nachname') or ''}, {r.get('vorname') or ''}".strip(", ")
+            cs, ce = str(r.get("cover_start") or ""), str(r.get("cover_end") or "")
+            win_txt = f" ({cs}-{ce})" if (cs or ce) else ""
+            lines.append(f"{nm}{win_txt} [gespeichert]")
+        saved_eids = {int(r["employee_id"]) for r in saved if r.get("employee_id") is not None}
+        for p in proposed:
+            if int(p["employee_id"]) in saved_eids:
+                continue
+            nm = str(p.get("employee_name") or "")
+            cs, ce = str(p.get("cover_start") or ""), str(p.get("cover_end") or "")
+            win_txt = f" ({cs}-{ce})" if (cs or ce) else ""
+            tag = "Teilabdeckung" if p.get("coverage_state") == "partial" else "Vorschlag"
+            lines.append(f"{nm}{win_txt} [{tag}]")
+
+        who = ", ".join(lines) if lines else "Keine Personen eingeplant"
+        ub_note = " — UNTERBESETZUNG (UB)!" if s.get("is_ub") else ""
+        self.ub_detail_lbl.setText(f"{ds} ({scode}) · {s.get('label')}{ub_note}: {who}")
 
     def _on_commit_week(self) -> None:
         if not self.ensure_unlocked_cb():

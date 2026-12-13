@@ -98,7 +98,7 @@ class StempeldingsV2Kernel:
                 "current_version": TARGET_DB_SCHEMA_VERSION,
                 "target_version": TARGET_DB_SCHEMA_VERSION,
                 "missing_tables": [],
-                "summary": "Neue Datenbank wird mit v2.0-Schema initialisiert.",
+                "summary": "Neue Datenbank wird initialisiert.",
             }
 
         with self._connect() as conn:
@@ -120,7 +120,7 @@ class StempeldingsV2Kernel:
         if cur_ver < TARGET_DB_SCHEMA_VERSION:
             parts.append(f"Schema-Version v{cur_ver} -> v{TARGET_DB_SCHEMA_VERSION}")
         if missing_tables:
-            parts.append(f"{len(missing_tables)} neue v2.0-Tabellen anlegen")
+            parts.append(f"{len(missing_tables)} neue Tabellen anlegen")
         return {
             "needs_migration": needs,
             "is_fresh_db": False,

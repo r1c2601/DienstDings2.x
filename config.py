@@ -4,7 +4,7 @@ import sys
 from typing import Any, Dict, Optional, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v2.2.1"
+APP_VERSION = "v2.2.3"
 TARGET_DB_SCHEMA_VERSION = 2
 
 GERMAN_STATES = [
@@ -404,3 +404,29 @@ def save_db_backend_config(cfg: Dict[str, Any]) -> str:
     with open(cfg_file, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     return cfg_file
+
+
+def get_table_layout_config_file() -> str:
+    return resolve_portable_path("table_layout.json")
+
+
+def load_table_layout_config() -> Dict[str, Any]:
+    lp = get_table_layout_config_file()
+    if os.path.exists(lp):
+        try:
+            with open(lp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_table_layout_config(data: Dict[str, Any]) -> None:
+    lp = get_table_layout_config_file()
+    try:
+        with open(lp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass

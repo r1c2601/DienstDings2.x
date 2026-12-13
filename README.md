@@ -1,8 +1,8 @@
-# Stempeldings (`v2.2.1`)
+# Stempeldings (`v2.2.3`)
 
 Schlanke, kostenfreie Zeiterfassung, Disposition, Fuhrpark- und Ausgabeverwaltung ohne Abo-Zwang und ohne Telemetrie – lokal portabel mit SQLite oder vorbereitet für den eigenen Docker-/PostgreSQL-Stack.
 
-## Enthaltene Module (`v1.5.0` + `v2.2.1`)
+## Enthaltene Module (`v1.5.0` + `v2.2.3`)
 - **Portable Pfade & `.env`:** Alle persistenten Ordner (`data/`, `backups/`, `logs/`, `templates/`, `exports/`) sowie `path_config.json`, `table_headers.json` und `.env` werden relativ zum EXE-/App-Verzeichnis aufgelöst.
 - **Einmalige DB-Prüf- & Migrationsroutine:** Prüft beim Start `schema_version` und fehlende Tabellen; bietet bei Bedarf ein Vor-Migrations-Backup (`stempeldings_pre-v2-migration_YYYY-MM-DD_HHMMSS.sqlite`) an und migriert danach.
 - **Zeiterfassung (`v1.5.0`):** Tageserfassung, Monatsübersicht, QR-Scan mit 30s-Sperre, akustischem Feedback, `#7F1D1D`-Hervorhebung (`in Klärung`), konfigurierbare Autopause (`>6h` / `>9h`), rollierende Backups, PDF-/QR-Exporte und CSV-Export-Composer.
