@@ -1540,3 +1540,121 @@ class DatabaseRepository:
             conn.execute("DELETE FROM shift_plan_entries WHERE id = ?", (int(plan_entry_id),))
             self._write_audit(conn, actor_username, "SHIFT_PLAN_SAVE", "shift_plan", int(plan_entry_id), f"Plan #{plan_entry_id}", "Aus Schichtplan entfernt")
         return True, "Eintrag aus dem Dienstplan entfernt."
+
+    def import_employees_from_csv(
+        self,
+        actor_username: str,
+        csv_path: str,
+        default_bereich_fallback: str = "Bereich 1",
+        default_location_fallback: str = "",
+    ) -> Tuple[bool, str, int]:
+        if not csv_path or not os.path.exists(csv_path):
+            return False, "CSV-Datei wurde nicht gefunden.", 0
+
+        raw_bytes = None
+        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+            try:
+                with open(csv_path, "r", encoding=enc) as f:
+                    raw_bytes = f.read()
+                break
+            except UnicodeDecodeError:
+                continue
+        if raw_bytes is None:
+            return False, "Zeichenkodierung der CSV-Datei konnte nicht gelesen werden.", 0
+
+        sample = raw_bytes[:2048]
+        delim = ";" if sample.count(";") >= sample.count(",") else ","
+        reader = csv.DictReader(io.StringIO(raw_bytes), delimiter=delim)
+        if not reader.fieldnames:
+            return False, "CSV-Datei enthält keine Kopfzeile.", 0
+
+        field_map = { (h or "").strip().lower(): h for h in reader.fieldnames if h }
+
+        def pick(row: Dict[str, Any], candidates: List[str], default: str = "") -> str:
+            for cand in candidates:
+                orig_key = field_map.get(cand.lower())
+                if orig_key is not None and row.get(orig_key) is not None:
+                    val = str(row.get(orig_key) or "").strip()
+                    if val != "":
+                        return val
+            return default
+
+        existing_depts = {d["name"] for d in self.list_departments()}
+        existing_locs = {l["name"] for l in self.list_locations()}
+        imported_count = 0
+        skipped_count = 0
+
+        for row in reader:
+            if not any((str(v or "").strip() for v in row.values())):
+                continue
+            pos_nr = pick(row, ["personalnummer", "pos", "pos_nr", "pnr", "persnr"], "")
+            nachname = pick(row, ["name", "nachname", "lastname", "surname"], "")
+            vorname = pick(row, ["vorname", "firstname"], "")
+            bereich = pick(row, ["abteilung", "bereich", "default_bereich", "department"], default_bereich_fallback or "Bereich 1")
+            subdept = pick(row, ["unterabteilung", "subdept", "default_subdept"], "")
+            loc_name = pick(row, ["standort", "location", "location_name"], default_location_fallback or "")
+            psa_serial = pick(row, ["seriennummer psa", "psa_serial", "serial", "psa"], "")
+            wstd_raw = pick(row, ["wochenstunden", "wochenstd", "wochenstd.", "weekly_hours"], "40")
+            astd_raw = pick(row, ["abwesenheitsstunden", "abwesenheitsstd", "absence_hours"], "8")
+
+            if not nachname and not vorname:
+                skipped_count += 1
+                continue
+            if not nachname:
+                nachname = vorname
+            if not vorname:
+                vorname = "-"
+
+            try:
+                wstd = float(wstd_raw.replace(",", "."))
+            except ValueError:
+                wstd = 40.0
+            try:
+                astd = float(astd_raw.replace(",", "."))
+            except ValueError:
+                astd = 8.0
+
+            if bereich and bereich not in existing_depts:
+                ok_d, _ = self.create_department(actor_username, bereich, location_name=loc_name)
+                if ok_d:
+                    existing_depts.add(bereich)
+
+            if loc_name and loc_name not in existing_locs:
+                ok_l, _ = self.create_location(actor_username, loc_name)
+                if ok_l:
+                    existing_locs.add(loc_name)
+
+            ok, _ = self.create_employee(
+                actor_username,
+                {
+                    "pos_nr": pos_nr,
+                    "nachname": nachname,
+                    "vorname": vorname,
+                    "wochenstunden": wstd,
+                    "abwesenheitsstunden": astd,
+                    "default_bereich": bereich,
+                    "default_subdept": subdept,
+                    "location_name": loc_name,
+                    "psa_serial": psa_serial,
+                },
+            )
+            if ok:
+                imported_count += 1
+            else:
+                skipped_count += 1
+
+        if imported_count > 0:
+            with self._connect() as conn:
+                self._write_audit(
+                    conn,
+                    actor_username,
+                    "CSV_IMPORT",
+                    "employees",
+                    None,
+                    os.path.basename(csv_path),
+                    f"{imported_count} Mitarbeiter importiert ({skipped_count} übersprungen)",
+                )
+
+        if imported_count == 0:
+            return False, f"Keine Mitarbeiter importiert ({skipped_count} Zeile(n) übersprungen). Bitte Kopfzeile prüfen.", 0
+        return True, f"{imported_count} Mitarbeiter aus CSV importiert ({skipped_count} übersprungen).", imported_count

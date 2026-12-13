@@ -669,9 +669,12 @@ class MainWindow(QMainWindow):
         btn_edit.clicked.connect(self._on_edit_emp)
         btn_del = QPushButton("Löschen")
         btn_del.clicked.connect(self._on_del_emp)
+        btn_csv_imp = QPushButton("CSV importieren")
+        btn_csv_imp.clicked.connect(self._on_import_emp_csv)
         top.addWidget(btn_add)
         top.addWidget(btn_edit)
         top.addWidget(btn_del)
+        top.addWidget(btn_csv_imp)
         top.addStretch()
         layout.addLayout(top)
 
@@ -792,6 +795,28 @@ class MainWindow(QMainWindow):
         self.repo.delete_shift_plan_entry(self._actor(), plan_entry_id)
         self._load_planning_table()
         self._load_audit_table()
+
+
+    def _on_import_emp_csv(self) -> None:
+        csv_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Mitarbeiter-CSV importieren",
+            "",
+            "CSV-Dateien (*.csv);;Alle Dateien (*.*)",
+        )
+        if not csv_path:
+            return
+        cur_loc = self._cur_loc()
+        loc_fb = "" if cur_loc == "Alle" else cur_loc
+        ok, msg, _ = self.repo.import_employees_from_csv(
+            self._actor(),
+            csv_path,
+            default_bereich_fallback="Bereich 1",
+            default_location_fallback=loc_fb,
+        )
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "CSV-Import", msg)
+        if ok:
+            self._refresh_all()
 
     def _on_add_emp(self) -> None:
         dlg = EmployeeDialog(self.repo.get_department_names(), standorte=self.repo.get_location_names(), subdepts_by_bereich=self._subdepts_map(), parent=self)
