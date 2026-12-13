@@ -65,12 +65,12 @@ jobs:
 
       - name: Linux-Binary mit PyInstaller bauen
         run: |
-          pyinstaller --noconfirm --noconsole --onedir --name "Stempeldings" --paths . `
-            --hidden-import main_window --hidden-import config --hidden-import database `
-            --hidden-import core_v2 --hidden-import holidays_util --hidden-import pdf_export `
-            --hidden-import qr_util --hidden-import sound_util --hidden-import ui_dialogs `
-            --hidden-import ui_handover_v2 --hidden-import ui_v2_modules `
-            --hidden-import pg_migration --hidden-import ui_pg_migration `
+          pyinstaller --noconfirm --noconsole --onedir --name "Stempeldings" --paths . \
+            --hidden-import main_window --hidden-import config --hidden-import database \
+            --hidden-import core_v2 --hidden-import holidays_util --hidden-import pdf_export \
+            --hidden-import qr_util --hidden-import sound_util --hidden-import ui_dialogs \
+            --hidden-import ui_handover_v2 --hidden-import ui_v2_modules \
+            --hidden-import pg_migration --hidden-import ui_pg_migration \
             --collect-all PySide6 --collect-all reportlab --collect-all psycopg main.py
           mkdir -p dist/Stempeldings/data dist/Stempeldings/backups dist/Stempeldings/logs dist/Stempeldings/templates dist/Stempeldings/exports
           cp -f README.md ANLEITUNG.txt .env.example dist/Stempeldings/ || true
