@@ -526,3 +526,92 @@ class CsvExportComposerDialog(QDialog):
             self.tpl_cb.clear()
             self.tpl_cb.addItems(list(self._templates.keys()))
             self.tpl_cb.setCurrentText(name.strip())
+
+
+class BulkEmployeeEditDialog(QDialog):
+    """Stapelbearbeitung für ausgewählte Mitarbeiter. PNr, Name, Vorname, PSA-Seriennr. & Verfügbarkeitsmatrix sind bewusst gesperrt."""
+
+    def __init__(self, count: int, bereiche: List[str], standorte: List[str], subdepts_by_bereich: Dict[str, List[str]], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Massenbearbeitung ({count} Mitarbeiter)")
+        self.setMinimumWidth(480)
+        self._subdepts_by_bereich = dict(subdepts_by_bereich or {})
+
+        layout = QVBoxLayout(self)
+        hint = QLabel(
+            "Nur angehakte Felder werden auf alle markierten Personen übertragen.\n"
+            "Personalnummer, Name, Vorname, Seriennummer PSA (z. B. Waffe) sowie die "
+            "persönliche Verfügbarkeitsmatrix bleiben immer unverändert."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #334155; font-size: 11px; padding-bottom: 6px;")
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        self.chk_bereich = QCheckBox("Standard-Bereich setzen:")
+        self.cb_bereich = QComboBox()
+        self.cb_bereich.addItems(bereiche or ["Bereich 1"])
+        self.cb_bereich.setEnabled(False)
+        self.chk_bereich.toggled.connect(self.cb_bereich.setEnabled)
+
+        self.chk_subdept = QCheckBox("Unterabteilung setzen:")
+        self.cb_subdept = QComboBox()
+        self.cb_subdept.setEditable(True)
+        self.cb_subdept.setEnabled(False)
+        self.chk_subdept.toggled.connect(self.cb_subdept.setEnabled)
+        self.cb_bereich.currentTextChanged.connect(self._reload_subdepts)
+        self._reload_subdepts(self.cb_bereich.currentText())
+
+        self.chk_loc = QCheckBox("Standort setzen:")
+        self.cb_loc = QComboBox()
+        self.cb_loc.addItem("")
+        self.cb_loc.addItems(standorte or [])
+        self.cb_loc.setEnabled(False)
+        self.chk_loc.toggled.connect(self.cb_loc.setEnabled)
+
+        self.chk_wstd = QCheckBox("Wochenstunden setzen:")
+        self.sp_wstd = QSpinBox()
+        self.sp_wstd.setRange(1, 80)
+        self.sp_wstd.setValue(40)
+        self.sp_wstd.setEnabled(False)
+        self.chk_wstd.toggled.connect(self.sp_wstd.setEnabled)
+
+        self.chk_leave = QCheckBox("Jahresurlaub (Tage) setzen:")
+        self.sp_leave = QSpinBox()
+        self.sp_leave.setRange(0, 60)
+        self.sp_leave.setValue(30)
+        self.sp_leave.setEnabled(False)
+        self.chk_leave.toggled.connect(self.sp_leave.setEnabled)
+
+        form.addRow(self.chk_bereich, self.cb_bereich)
+        form.addRow(self.chk_subdept, self.cb_subdept)
+        form.addRow(self.chk_loc, self.cb_loc)
+        form.addRow(self.chk_wstd, self.sp_wstd)
+        form.addRow(self.chk_leave, self.sp_leave)
+        layout.addLayout(form)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Ok).setText("Auf Auswahl anwenden")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def _reload_subdepts(self, bereich_name: str) -> None:
+        self.cb_subdept.clear()
+        self.cb_subdept.addItem("")
+        for s in self._subdepts_by_bereich.get(bereich_name) or []:
+            self.cb_subdept.addItem(s)
+
+    def get_selected_updates(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.chk_bereich.isChecked():
+            out["default_bereich"] = self.cb_bereich.currentText().strip()
+        if self.chk_subdept.isChecked():
+            out["default_subdept"] = self.cb_subdept.currentText().strip()
+        if self.chk_loc.isChecked():
+            out["location_name"] = self.cb_loc.currentText().strip()
+        if self.chk_wstd.isChecked():
+            out["wochenstunden"] = self.sp_wstd.value()
+        if self.chk_leave.isChecked():
+            out["annual_leave_days"] = self.sp_leave.value()
+        return out

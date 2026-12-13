@@ -4,7 +4,7 @@ import sys
 from typing import Any, Dict, Optional, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v2.1.0"
+APP_VERSION = "v2.2.0"
 TARGET_DB_SCHEMA_VERSION = 2
 
 GERMAN_STATES = [
@@ -344,6 +344,13 @@ AUDIT_ACTION_LABELS = {
     "VEHICLE_UPDATE": "Fahrzeug geändert",
     "VEHICLE_DELETE": "Fahrzeug gelöscht",
     "FLEET_EXPENSE_ADD": "Tank-/Kostenbeleg erfasst",
+    "EMP_BULK_UPDATE": "Personal-Massenänderung",
+    "SHIFT_TPL_SAVE": "Schichtvorlage gespeichert",
+    "SHIFT_TPL_DELETE": "Schichtvorlage gelöscht",
+    "LEAVE_SAVE": "Urlaub/Abwesenheit gespeichert",
+    "LEAVE_DELETE": "Urlaub/Abwesenheit gelöscht",
+    "BLOCK_PERIOD_SAVE": "Urlaubssperrzeit gespeichert",
+    "KEY_HANDOVER": "Schlüsselbewegung verbucht",
 }
 
 DEFAULT_ITEM_MODULE_LABEL = "Schlüsselverwaltung"

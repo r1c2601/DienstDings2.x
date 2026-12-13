@@ -1048,3 +1048,339 @@ class CompatibilityMatrixTabWidget(QWidget):
                 info["reason"] = reason_override
             self._dirty_pairs.discard(pkey)
             self._on_save_cell_cb(pkey[0], pkey[1], info.get("state", "ok"), info.get("reason", ""))
+
+
+class PlanningV2WorkbenchWidget(QWidget):
+    """Komplettes v2.2.0-Modul für Dienst- & Urlaubsplanung (Wochenvorschlag vs. Übernehmen, Schichtvorlagen/Hilfsschichten, Urlaub & Sperrzeiten)."""
+
+    def __init__(self, repo, get_actor_cb, get_loc_cb, ensure_unlocked_cb, on_changed_cb, parent=None):
+        super().__init__(parent)
+        self.repo = repo
+        self.get_actor_cb = get_actor_cb
+        self.get_loc_cb = get_loc_cb
+        self.ensure_unlocked_cb = ensure_unlocked_cb
+        self.on_changed_cb = on_changed_cb
+        self._last_proposals: List[Dict[str, Any]] = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(8)
+
+        title = QLabel("Dienst- & Urlaubsplanung (v2.2.0)")
+        title.setStyleSheet("font-size: 20px; font-weight: 700;")
+        layout.addWidget(title)
+
+        from PySide6.QtWidgets import QTabWidget, QMessageBox
+        self._msg = QMessageBox
+        tabs = QTabWidget()
+        tabs.addTab(self._build_week_plan_tab(), "Wochenplanung & Vorschlag")
+        tabs.addTab(self._build_shift_templates_tab(), "Schichtvorlagen & Hilfsschichten")
+        tabs.addTab(self._build_leave_tab(), "Urlaub, Resturlaub & Sperrzeiten")
+        layout.addWidget(tabs, 1)
+
+    def _build_week_plan_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        top = QHBoxLayout()
+        self.wk_monday = QDateEdit(QDate.currentDate())
+        self.wk_monday.setCalendarPopup(True)
+        self.wk_shift_cb = QComboBox()
+        self.wk_bereich_cb = QComboBox()
+        btn_prev = QPushButton("Vorschlag erzeugen")
+        btn_prev.clicked.connect(self._on_preview_week)
+        btn_commit = QPushButton("Übernehmen")
+        btn_commit.clicked.connect(self._on_commit_week)
+        top.addWidget(QLabel("Wochenstart (Mo):"))
+        top.addWidget(self.wk_monday)
+        top.addWidget(QLabel("Schicht / Hilfsschicht:"))
+        top.addWidget(self.wk_shift_cb)
+        top.addWidget(QLabel("Bereich:"))
+        top.addWidget(self.wk_bereich_cb)
+        top.addWidget(btn_prev)
+        top.addWidget(btn_commit)
+        top.addStretch()
+        v.addLayout(top)
+
+        self.ub_table = QTableWidget(1, 7)
+        self.ub_table.setMaximumHeight(82)
+        v.addWidget(self.ub_table)
+
+        self.prop_table = QTableWidget(0, 6)
+        self.prop_table.setHorizontalHeaderLabels(["Datum", "Schicht", "Personal-Nr.", "Mitarbeiter", "Zeitfenster", "Status / Hinweis"])
+        self.prop_table.horizontalHeader().setStretchLastSection(True)
+        v.addWidget(self.prop_table, 1)
+        return w
+
+    def _build_shift_templates_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        form = QFormLayout()
+        self.st_code = QLineEdit()
+        self.st_code.setPlaceholderText("z. B. F, S, N oder H1")
+        self.st_name = QLineEdit()
+        self.st_name.setPlaceholderText("z. B. Frühschicht oder Hilfsschicht Vormittag")
+        self.st_bereich = QComboBox()
+        self.st_bereich.setEditable(True)
+        self.st_start = QLineEdit("06:00")
+        self.st_end = QLineEdit("14:00")
+        self.st_min = QSpinBox()
+        self.st_min.setRange(0, 50)
+        self.st_min.setValue(1)
+        self.st_max = QSpinBox()
+        self.st_max.setRange(1, 50)
+        self.st_max.setValue(3)
+        self.st_helper = QCheckBox("Als frei definierbare Hilfsschicht kennzeichnen")
+        form.addRow("Kürzel*:", self.st_code)
+        form.addRow("Bezeichnung*:", self.st_name)
+        form.addRow("Bereich (leer = alle):", self.st_bereich)
+        form.addRow("Start (HH:MM):", self.st_start)
+        form.addRow("Ende (HH:MM, inkl. Nacht):", self.st_end)
+        form.addRow("Min. Besetzung (UB darunter):", self.st_min)
+        form.addRow("Max. Besetzung:", self.st_max)
+        form.addRow("", self.st_helper)
+        v.addLayout(form)
+
+        row = QHBoxLayout()
+        btn_save = QPushButton("Schichtvorlage speichern")
+        btn_save.clicked.connect(self._on_save_shift_def)
+        btn_del = QPushButton("Ausgewählte Vorlage löschen")
+        btn_del.clicked.connect(self._on_delete_shift_def)
+        row.addWidget(btn_save)
+        row.addWidget(btn_del)
+        row.addStretch()
+        v.addLayout(row)
+
+        self.st_table = QTableWidget(0, 6)
+        self.st_table.setHorizontalHeaderLabels(["Kürzel", "Bezeichnung", "Bereich", "Zeit", "Min / Max", "Typ"])
+        self.st_table.horizontalHeader().setStretchLastSection(True)
+        v.addWidget(self.st_table, 1)
+        return w
+
+    def _build_leave_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        form = QFormLayout()
+        self.lv_emp = QComboBox()
+        self.lv_type = QComboBox()
+        self.lv_type.addItems(["U", "K", "Frei"])
+        self.lv_from = QDateEdit(QDate.currentDate())
+        self.lv_from.setCalendarPopup(True)
+        self.lv_to = QDateEdit(QDate.currentDate())
+        self.lv_to.setCalendarPopup(True)
+        self.lv_status = QComboBox()
+        self.lv_status.addItems(["beantragt", "genehmigt", "abgelehnt"])
+        self.lv_note = QLineEdit()
+        form.addRow("Mitarbeiter:", self.lv_emp)
+        form.addRow("Art (U / K / Frei):", self.lv_type)
+        form.addRow("Von:", self.lv_from)
+        form.addRow("Bis:", self.lv_to)
+        form.addRow("Status:", self.lv_status)
+        form.addRow("Hinweis:", self.lv_note)
+        v.addLayout(form)
+
+        row = QHBoxLayout()
+        btn_add_lv = QPushButton("Urlaub / Abwesenheit speichern")
+        btn_add_lv.clicked.connect(self._on_save_leave)
+        btn_app = QPushButton("Markierten Antrag genehmigen")
+        btn_app.clicked.connect(lambda: self._on_set_leave_status("genehmigt"))
+        btn_blk = QPushButton("Sperrzeit für Zeitraum setzen")
+        btn_blk.clicked.connect(self._on_add_block)
+        row.addWidget(btn_add_lv)
+        row.addWidget(btn_app)
+        row.addWidget(btn_blk)
+        row.addStretch()
+        v.addLayout(row)
+
+        self.lv_table = QTableWidget(0, 7)
+        self.lv_table.setHorizontalHeaderLabels(["Mitarbeiter", "Art", "Von", "Bis", "AT", "Resturlaub", "Status"])
+        self.lv_table.horizontalHeader().setStretchLastSection(True)
+        v.addWidget(self.lv_table, 1)
+        return w
+
+    def reload_all(self) -> None:
+        depts = ["Alle"] + self.repo.get_department_names()
+        cur_b = self.wk_bereich_cb.currentText()
+        self.wk_bereich_cb.clear()
+        self.wk_bereich_cb.addItems(depts)
+        if cur_b in depts:
+            self.wk_bereich_cb.setCurrentText(cur_b)
+
+        self.st_bereich.clear()
+        self.st_bereich.addItem("")
+        self.st_bereich.addItems(self.repo.get_department_names())
+
+        sdefs = self.repo.list_shift_definitions()
+        cur_s = self.wk_shift_cb.currentData()
+        self.wk_shift_cb.clear()
+        for sd in sdefs:
+            tag = " [Hilfsschicht]" if sd.get("is_helper") else ""
+            self.wk_shift_cb.addItem(f"{sd['code']} – {sd['name']} ({sd['start_hhmm']}-{sd['end_hhmm']}){tag}", sd["code"])
+        if cur_s:
+            idx = self.wk_shift_cb.findData(cur_s)
+            if idx >= 0:
+                self.wk_shift_cb.setCurrentIndex(idx)
+
+        self.st_table.setRowCount(len(sdefs))
+        for r_i, sd in enumerate(sdefs):
+            vals = [
+                str(sd["code"]),
+                str(sd["name"]),
+                str(sd.get("bereich") or "Alle"),
+                f"{sd['start_hhmm']}–{sd['end_hhmm']}",
+                f"{sd['min_crew']} / {sd['max_crew']}",
+                "Hilfsschicht" if sd.get("is_helper") else "Regelschicht",
+            ]
+            for c_i, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                it.setData(Qt.UserRole, sd.get("id"))
+                self.st_table.setItem(r_i, c_i, it)
+        self.st_table.resizeColumnsToContents()
+
+        emps = self.repo.list_employees(include_inactive=False, location_filter=self.get_loc_cb())
+        self.lv_emp.clear()
+        for e in emps:
+            self.lv_emp.addItem(f"{e.get('pos_nr') or ''} – {e['nachname']}, {e['vorname']}".strip(" –"), e["id"])
+
+        lvs = self.repo.list_leave_requests(location_filter=self.get_loc_cb())
+        self.lv_table.setRowCount(len(lvs))
+        for r_i, lv in enumerate(lvs):
+            vals = [
+                f"{lv['nachname']}, {lv['vorname']}",
+                str(lv["leave_type"]),
+                str(lv["date_from"]),
+                str(lv["date_to"]),
+                f"{float(lv['days_count']):.0f}",
+                f"{float(lv['remaining_leave_days']):.1f}",
+                str(lv["status"]),
+            ]
+            for c_i, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                it.setData(Qt.UserRole, lv["id"])
+                self.lv_table.setItem(r_i, c_i, it)
+        self.lv_table.resizeColumnsToContents()
+
+    def _on_preview_week(self) -> None:
+        scode = self.wk_shift_cb.currentData() or "F"
+        res = self.repo.generate_week_proposal(
+            self.wk_monday.date().toString("yyyy-MM-dd"),
+            scode,
+            bereich=self.wk_bereich_cb.currentText() or "Alle",
+            location_filter=self.get_loc_cb(),
+        )
+        self._last_proposals = list(res.get("proposals") or [])
+        sums = res.get("day_summaries") or []
+        self.ub_table.setHorizontalHeaderLabels([s["date"] for s in sums])
+        for c_i, s in enumerate(sums):
+            it = QTableWidgetItem(s["label"])
+            it.setTextAlignment(Qt.AlignCenter)
+            if s["is_ub"]:
+                it.setBackground(QColor("#7F1D1D"))
+                it.setForeground(QColor("#FFFFFF"))
+            else:
+                it.setBackground(QColor("#DCFCE7"))
+                it.setForeground(QColor("#14532D"))
+            self.ub_table.setItem(0, c_i, it)
+        self.ub_table.resizeColumnsToContents()
+
+        self.prop_table.setRowCount(len(self._last_proposals))
+        for r_i, p in enumerate(self._last_proposals):
+            vals = [
+                str(p["plan_date"]),
+                str(p["shift_band"]),
+                str(p["pos_nr"]),
+                str(p["employee_name"]),
+                f"{p['cover_start']}–{p['cover_end']}",
+                str(p["note"]),
+            ]
+            for c_i, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                if p.get("coverage_state") == "partial":
+                    it.setBackground(QColor("#FEF08A"))
+                    it.setForeground(QColor("#713F12"))
+                self.prop_table.setItem(r_i, c_i, it)
+        self.prop_table.resizeColumnsToContents()
+
+    def _on_commit_week(self) -> None:
+        if not self.ensure_unlocked_cb():
+            return
+        ok, msg, _ = self.repo.commit_week_proposal(self.get_actor_cb(), self._last_proposals)
+        (self._msg.information if ok else self._msg.warning)(self, "Wochenplanung übernehmen", msg)
+        if ok:
+            self.on_changed_cb()
+
+    def _on_save_shift_def(self) -> None:
+        if not self.ensure_unlocked_cb():
+            return
+        ok, msg = self.repo.save_shift_definition(
+            self.get_actor_cb(),
+            {
+                "code": self.st_code.text(),
+                "name": self.st_name.text(),
+                "bereich": self.st_bereich.currentText(),
+                "start_hhmm": self.st_start.text(),
+                "end_hhmm": self.st_end.text(),
+                "min_crew": self.st_min.value(),
+                "max_crew": self.st_max.value(),
+                "is_helper": self.st_helper.isChecked(),
+            },
+        )
+        (self._msg.information if ok else self._msg.warning)(self, "Schichtvorlage", msg)
+        if ok:
+            self.reload_all()
+            self.on_changed_cb()
+
+    def _on_delete_shift_def(self) -> None:
+        if not self.ensure_unlocked_cb():
+            return
+        rows = sorted({i.row() for i in self.st_table.selectedIndexes()})
+        if not rows:
+            return
+        did = self.st_table.item(rows[0], 0).data(Qt.UserRole)
+        if did:
+            ok, msg = self.repo.delete_shift_definition(self.get_actor_cb(), int(did))
+            (self._msg.information if ok else self._msg.warning)(self, "Schichtvorlage", msg)
+            self.reload_all()
+
+    def _on_save_leave(self) -> None:
+        if not self.ensure_unlocked_cb():
+            return
+        eid = self.lv_emp.currentData()
+        if eid is None:
+            return
+        ok, msg = self.repo.save_leave_request(
+            self.get_actor_cb(),
+            int(eid),
+            self.lv_type.currentText(),
+            self.lv_from.date().toString("yyyy-MM-dd"),
+            self.lv_to.date().toString("yyyy-MM-dd"),
+            status=self.lv_status.currentText(),
+            note=self.lv_note.text(),
+        )
+        (self._msg.information if ok else self._msg.warning)(self, "Urlaubsplanung", msg)
+        if ok:
+            self.reload_all()
+            self.on_changed_cb()
+
+    def _on_set_leave_status(self, new_status: str) -> None:
+        if not self.ensure_unlocked_cb():
+            return
+        rows = sorted({i.row() for i in self.lv_table.selectedIndexes()})
+        if not rows:
+            return
+        rid = self.lv_table.item(rows[0], 0).data(Qt.UserRole)
+        if rid:
+            ok, msg = self.repo.update_leave_status(self.get_actor_cb(), int(rid), new_status)
+            (self._msg.information if ok else self._msg.warning)(self, "Urlaubsplanung", msg)
+            self.reload_all()
+
+    def _on_add_block(self) -> None:
+        if not self.ensure_unlocked_cb():
+            return
+        ok, msg = self.repo.add_leave_block_period(
+            self.get_actor_cb(),
+            self.wk_bereich_cb.currentText() or "Alle",
+            self.lv_from.date().toString("yyyy-MM-dd"),
+            self.lv_to.date().toString("yyyy-MM-dd"),
+            self.lv_note.text() or "Sperrzeit",
+        )
+        (self._msg.information if ok else self._msg.warning)(self, "Urlaubssperrzeit", msg)

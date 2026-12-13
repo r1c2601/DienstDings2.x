@@ -297,7 +297,7 @@ class DatabaseRepository:
                 CREATE TABLE IF NOT EXISTS shift_plan_entries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     plan_date TEXT NOT NULL,
-                    shift_band TEXT NOT NULL CHECK(shift_band IN ('F', 'S', 'N')),
+                    shift_band TEXT NOT NULL,
                     bereich TEXT NOT NULL,
                     subdept TEXT NOT NULL DEFAULT '',
                     employee_id INTEGER NOT NULL,
@@ -307,8 +307,68 @@ class DatabaseRepository:
                     UNIQUE(plan_date, shift_band, employee_id),
                     FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS shift_definitions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    bereich TEXT NOT NULL DEFAULT '',
+                    subdept TEXT NOT NULL DEFAULT '',
+                    start_hhmm TEXT NOT NULL DEFAULT '06:00',
+                    end_hhmm TEXT NOT NULL DEFAULT '14:00',
+                    min_crew INTEGER NOT NULL DEFAULT 1,
+                    max_crew INTEGER NOT NULL DEFAULT 2,
+                    is_helper INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS leave_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    employee_id INTEGER NOT NULL,
+                    leave_type TEXT NOT NULL DEFAULT 'U',
+                    date_from TEXT NOT NULL,
+                    date_to TEXT NOT NULL,
+                    days_count REAL NOT NULL DEFAULT 1.0,
+                    status TEXT NOT NULL DEFAULT 'beantragt' CHECK(status IN ('beantragt', 'genehmigt', 'abgelehnt')),
+                    note TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS leave_block_periods (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bereich TEXT NOT NULL DEFAULT 'Alle',
+                    date_from TEXT NOT NULL,
+                    date_to TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS key_movements (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    key_id INTEGER NOT NULL,
+                    key_code TEXT NOT NULL DEFAULT '',
+                    key_name TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    employee_label TEXT NOT NULL DEFAULT '',
+                    tour_ref TEXT NOT NULL DEFAULT '',
+                    seal_code TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    occurred_at TEXT NOT NULL,
+                    actor_username TEXT NOT NULL DEFAULT ''
+                );
                 '''
             )
+            if 'annual_leave_days' not in emp_cols:
+                conn.execute("ALTER TABLE employees ADD COLUMN annual_leave_days REAL NOT NULL DEFAULT 30.0")
+            sp_cols = {r[1] for r in conn.execute('PRAGMA table_info(shift_plan_entries)').fetchall()}
+            if 'cover_start' not in sp_cols:
+                conn.execute("ALTER TABLE shift_plan_entries ADD COLUMN cover_start TEXT NOT NULL DEFAULT ''")
+            if 'cover_end' not in sp_cols:
+                conn.execute("ALTER TABLE shift_plan_entries ADD COLUMN cover_end TEXT NOT NULL DEFAULT ''")
+            if 'coverage_state' not in sp_cols:
+                conn.execute("ALTER TABLE shift_plan_entries ADD COLUMN coverage_state TEXT NOT NULL DEFAULT 'full'")
+            if 'is_exception' not in sp_cols:
+                conn.execute("ALTER TABLE shift_plan_entries ADD COLUMN is_exception INTEGER NOT NULL DEFAULT 0")
+
             if conn.execute("SELECT COUNT(*) AS cnt FROM departments").fetchone()["cnt"] == 0:
                 for idx, area_name in enumerate(DEFAULT_AREAS, start=1):
                     conn.execute("INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)", (area_name, idx, now))
@@ -1659,3 +1719,472 @@ class DatabaseRepository:
         if imported_count == 0:
             return False, f"Keine Mitarbeiter importiert ({skipped_count} Zeile(n) übersprungen). Bitte Kopfzeile prüfen.", 0
         return True, f"{imported_count} Mitarbeiter aus CSV importiert ({skipped_count} übersprungen).", imported_count
+
+
+    # --- Zeitfenster-Schnittmenge (inkl. Mitternachtsübergang) ---
+    @staticmethod
+    def _window_to_segments(start_hhmm: str, end_hhmm: str) -> List[Tuple[int, int]]:
+        s = _parse_window_minutes(start_hhmm, is_end=False)
+        e = _parse_window_minutes(end_hhmm, is_end=True)
+        if s is None or e is None:
+            return []
+        if e == s:
+            return [(0, 1440)]
+        if e < s:
+            return [(s, 1440 + e)]
+        return [(s, e)]
+
+    @staticmethod
+    def _fmt_seg_time(minute_val: int) -> str:
+        m = int(minute_val) % 1440
+        return f"{m // 60:02d}:{m % 60:02d}"
+
+    @classmethod
+    def compute_shift_coverage(
+        cls,
+        avail_from: str,
+        avail_to: str,
+        shift_start: str,
+        shift_end: str,
+    ) -> Dict[str, Any]:
+        sh_segs = cls._window_to_segments(shift_start, shift_end)
+        if not sh_segs:
+            return {"state": "none", "cover_start": "", "cover_end": "", "missing": []}
+        s0, s1 = sh_segs[0]
+        av_s = _parse_window_minutes(avail_from, is_end=False)
+        av_e = _parse_window_minutes(avail_to, is_end=True)
+        if av_s is None or av_e is None:
+            return {"state": "none", "cover_start": "", "cover_end": "", "missing": [(s0, s1)]}
+        if av_e <= av_s:
+            av_segs = [(av_s, 1440 + av_e)]
+        else:
+            av_segs = [(av_s, av_e), (1440 + av_s, 1440 + av_e)]
+
+        best: Optional[Tuple[int, int]] = None
+        for a0, a1 in av_segs:
+            ov0, ov1 = max(s0, a0), min(s1, a1)
+            if ov1 > ov0:
+                if best is None or (ov1 - ov0) > (best[1] - best[0]):
+                    best = (ov0, ov1)
+        if best is None:
+            return {"state": "none", "cover_start": "", "cover_end": "", "missing": [f"{shift_start}-{shift_end}"]}
+        c0, c1 = best
+        missing: List[str] = []
+        if c0 > s0:
+            missing.append(f"{cls._fmt_seg_time(s0)}-{cls._fmt_seg_time(c0)}")
+        if c1 < s1:
+            missing.append(f"{cls._fmt_seg_time(c1)}-{cls._fmt_seg_time(s1)}")
+        state = "full" if not missing else "partial"
+        return {
+            "state": state,
+            "cover_start": cls._fmt_seg_time(c0),
+            "cover_end": cls._fmt_seg_time(c1),
+            "missing": missing,
+        }
+
+    # --- Personal-Massenbearbeitung (schützt strikt PNr, Name, Vorname, PSA-Seriennr., Verfügbarkeitsmatrix) ---
+    def bulk_update_employees(
+        self,
+        actor_username: str,
+        employee_ids: List[int],
+        updates: Dict[str, Any],
+    ) -> Tuple[bool, str, int]:
+        allowed_keys = {
+            "default_bereich",
+            "default_subdept",
+            "location_name",
+            "wochenstunden",
+            "abwesenheitsstunden",
+            "annual_leave_days",
+        }
+        clean_updates = {k: v for k, v in (updates or {}).items() if k in allowed_keys}
+        ids = [int(x) for x in (employee_ids or []) if x is not None]
+        if not ids:
+            return False, "Keine Mitarbeiter für die Massenänderung ausgewählt.", 0
+        if not clean_updates:
+            return False, "Bitte mindestens ein zu änderndes Feld aktivieren.", 0
+
+        set_parts: List[str] = []
+        params: List[Any] = []
+        for col, val in clean_updates.items():
+            set_parts.append(f"{col} = ?")
+            if col in ("wochenstunden", "abwesenheitsstunden", "annual_leave_days"):
+                params.append(float(str(val).replace(",", ".")))
+            else:
+                params.append(str(val or "").strip())
+
+        placeholders = ", ".join(["?"] * len(ids))
+        sql = f"UPDATE employees SET {', '.join(set_parts)} WHERE id IN ({placeholders})"
+        with self._connect() as conn:
+            cur = conn.execute(sql, params + ids)
+            changed = int(cur.rowcount or 0)
+            self._write_audit(
+                conn,
+                actor_username,
+                "EMP_BULK_UPDATE",
+                "employees",
+                None,
+                f"{changed} Mitarbeiter",
+                "Massenänderung: " + ", ".join(f"{k}={v}" for k, v in clean_updates.items()),
+            )
+        return True, f"Massenänderung auf {changed} Mitarbeiter angewendet (PNr, Name, Vorname, PSA-Seriennr. und Verfügbarkeitsmatrix blieben unverändert).", changed
+
+    # --- Schichtvorlagen & Hilfsschichten (inkl. Min-/Max-Besetzung) ---
+    def list_shift_definitions(self, bereich: Optional[str] = None, include_inactive: bool = False) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM shift_definitions WHERE 1=1"
+        params: List[Any] = []
+        if not include_inactive:
+            sql += " AND is_active = 1"
+        if bereich and bereich != "Alle":
+            sql += " AND (bereich = '' OR bereich = ?)"
+            params.append(bereich.strip())
+        sql += " ORDER BY is_helper ASC, code ASC, id ASC"
+        with self._connect() as conn:
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        if not rows and not include_inactive:
+            return [
+                {"id": 0, "code": "F", "name": "Frühschicht", "bereich": "", "subdept": "", "start_hhmm": "06:00", "end_hhmm": "14:00", "min_crew": 1, "max_crew": 3, "is_helper": 0, "is_active": 1},
+                {"id": 0, "code": "S", "name": "Spätschicht", "bereich": "", "subdept": "", "start_hhmm": "14:00", "end_hhmm": "22:00", "min_crew": 1, "max_crew": 3, "is_helper": 0, "is_active": 1},
+                {"id": 0, "code": "N", "name": "Nachtschicht", "bereich": "", "subdept": "", "start_hhmm": "22:00", "end_hhmm": "06:00", "min_crew": 1, "max_crew": 2, "is_helper": 0, "is_active": 1},
+            ]
+        return rows
+
+    def save_shift_definition(self, actor_username: str, data: Dict[str, Any], def_id: Optional[int] = None) -> Tuple[bool, str]:
+        code = (data.get("code") or "").strip().upper()
+        name = (data.get("name") or "").strip()
+        if not code or not name:
+            return False, "Schichtkürzel und Bezeichnung sind Pflichtfelder."
+        min_c = max(0, int(data.get("min_crew", 1) or 0))
+        max_c = max(min_c, int(data.get("max_crew", max(1, min_c)) or min_c))
+        start_hhmm = (data.get("start_hhmm") or "06:00").strip()
+        end_hhmm = (data.get("end_hhmm") or "14:00").strip()
+        bereich = (data.get("bereich") or "").strip()
+        subdept = (data.get("subdept") or "").strip()
+        is_helper = 1 if data.get("is_helper") else 0
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with self._connect() as conn:
+                if def_id:
+                    conn.execute(
+                        "UPDATE shift_definitions SET code=?, name=?, bereich=?, subdept=?, start_hhmm=?, end_hhmm=?, min_crew=?, max_crew=?, is_helper=? WHERE id=?",
+                        (code, name, bereich, subdept, start_hhmm, end_hhmm, min_c, max_c, is_helper, int(def_id)),
+                    )
+                    self._write_audit(conn, actor_username, "SHIFT_TPL_SAVE", "shift_definition", int(def_id), code, f"{name} ({start_hhmm}-{end_hhmm}, Min {min_c}/Max {max_c})")
+                    return True, f"Schichtvorlage '{code}' aktualisiert."
+                cur = conn.execute(
+                    "INSERT INTO shift_definitions (code, name, bereich, subdept, start_hhmm, end_hhmm, min_crew, max_crew, is_helper, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                    (code, name, bereich, subdept, start_hhmm, end_hhmm, min_c, max_c, is_helper, now),
+                )
+                self._write_audit(conn, actor_username, "SHIFT_TPL_SAVE", "shift_definition", cur.lastrowid, code, f"{name} ({start_hhmm}-{end_hhmm}, Min {min_c}/Max {max_c}, Hilfsschicht={is_helper})")
+                return True, f"Schichtvorlage '{code}' gespeichert."
+        except sqlite3.IntegrityError:
+            return False, f"Schichtkürzel '{code}' existiert bereits."
+
+    def delete_shift_definition(self, actor_username: str, def_id: int) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT code FROM shift_definitions WHERE id = ?", (int(def_id),)).fetchone()
+            if not row:
+                return False, "Schichtvorlage nicht gefunden."
+            conn.execute("DELETE FROM shift_definitions WHERE id = ?", (int(def_id),))
+            self._write_audit(conn, actor_username, "SHIFT_TPL_DELETE", "shift_definition", int(def_id), row["code"], "Schichtvorlage gelöscht")
+        return True, f"Schichtvorlage '{row['code']}' gelöscht."
+
+    # --- Getrennte Vorplanung: Vorschlag erzeugen vs. Übernehmen (1 Schichtart/Arbeitswoche, gelbe Teilabdeckung, rote UB) ---
+    def generate_week_proposal(
+        self,
+        monday_date: str,
+        shift_code: str,
+        bereich: str = "Alle",
+        subdept: str = "",
+        location_filter: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        defs = {d["code"]: d for d in self.list_shift_definitions(bereich=bereich)}
+        sdef = defs.get(shift_code) or {
+            "code": shift_code,
+            "name": shift_code,
+            "start_hhmm": "06:00",
+            "end_hhmm": "14:00",
+            "min_crew": 1,
+            "max_crew": 2,
+            "is_helper": 0,
+        }
+        start_dt = datetime.strptime(monday_date, "%Y-%m-%d").date()
+        week_dates = [(start_dt + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
+        day_keys = ["mo", "di", "mi", "do", "fr", "sa", "so"]
+
+        emps = self.list_employees(include_inactive=False, location_filter=location_filter)
+        proposals: List[Dict[str, Any]] = []
+        day_summaries: List[Dict[str, Any]] = []
+
+        with self._connect() as conn:
+            existing_week = [
+                dict(r)
+                for r in conn.execute(
+                    f"SELECT * FROM shift_plan_entries WHERE plan_date IN ({','.join(['?']*7)})",
+                    week_dates,
+                ).fetchall()
+            ]
+            approved_leaves = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM leave_requests WHERE status = 'genehmigt' AND date_to >= ? AND date_from <= ?",
+                    (week_dates[0], week_dates[-1]),
+                ).fetchall()
+            ]
+
+        emp_week_shift: Dict[int, str] = {}
+        for ew in existing_week:
+            emp_week_shift.setdefault(int(ew["employee_id"]), str(ew["shift_band"]))
+
+        min_crew = int(sdef.get("min_crew", 1) or 0)
+        max_crew = max(min_crew, int(sdef.get("max_crew", max(1, min_crew)) or min_crew))
+
+        for d_idx, ds in enumerate(week_dates):
+            dkey = day_keys[d_idx]
+            existing_today = [
+                r for r in existing_week
+                if r["plan_date"] == ds and r["shift_band"] == shift_code
+                and (bereich == "Alle" or r["bereich"] == bereich)
+            ]
+            assigned_ids = {int(r["employee_id"]) for r in existing_today}
+            day_proposed: List[Dict[str, Any]] = []
+
+            for e in emps:
+                if len(assigned_ids) + len(day_proposed) >= max_crew:
+                    break
+                eid = int(e["id"])
+                if eid in assigned_ids:
+                    continue
+                if bereich != "Alle" and (e.get("default_bereich") or "") != bereich:
+                    continue
+                if subdept and subdept != "Alle" and (e.get("default_subdept") or "") != subdept:
+                    continue
+                if any(int(lv["employee_id"]) == eid and lv["date_from"] <= ds <= lv["date_to"] for lv in approved_leaves):
+                    continue
+                # Regel: max. eine Schichtart pro Arbeitswoche
+                bound_shift = emp_week_shift.get(eid)
+                if bound_shift and bound_shift != shift_code:
+                    continue
+
+                wins = self.get_employee_weekday_windows(eid)
+                wspec = wins.get(dkey) or {"enabled": True, "from": "00:00", "to": "24:00"}
+                if not wspec.get("enabled", True):
+                    continue
+
+                cov = self.compute_shift_coverage(
+                    str(wspec.get("from", "00:00")),
+                    str(wspec.get("to", "24:00")),
+                    str(sdef["start_hhmm"]),
+                    str(sdef["end_hhmm"]),
+                )
+                if cov["state"] == "none":
+                    continue
+
+                emp_week_shift[eid] = shift_code
+                rec = {
+                    "plan_date": ds,
+                    "shift_band": shift_code,
+                    "employee_id": eid,
+                    "pos_nr": e.get("pos_nr") or "",
+                    "employee_name": f"{e.get('nachname')}, {e.get('vorname')}",
+                    "bereich": (e.get("default_bereich") if bereich == "Alle" else bereich) or "Bereich 1",
+                    "subdept": (e.get("default_subdept") if not subdept else subdept) or "",
+                    "cover_start": cov["cover_start"],
+                    "cover_end": cov["cover_end"],
+                    "coverage_state": cov["state"],
+                    "missing": cov["missing"],
+                    "note": (
+                        f"Teilabdeckung {cov['cover_start']}-{cov['cover_end']} (offen: {', '.join(cov['missing'])})"
+                        if cov["state"] == "partial"
+                        else f"Volle Abdeckung {cov['cover_start']}-{cov['cover_end']}"
+                    ),
+                }
+                day_proposed.append(rec)
+                proposals.append(rec)
+
+            total_count = len(assigned_ids) + len(day_proposed)
+            is_ub = total_count < min_crew
+            day_summaries.append({
+                "date": ds,
+                "shift_code": shift_code,
+                "count": total_count,
+                "min_crew": min_crew,
+                "max_crew": max_crew,
+                "is_ub": is_ub,
+                "label": f"{total_count}/{min_crew}..{max_crew} UB" if is_ub else f"{total_count}/{min_crew}..{max_crew}",
+            })
+
+        return {"shift": sdef, "week_dates": week_dates, "proposals": proposals, "day_summaries": day_summaries}
+
+    def commit_week_proposal(self, actor_username: str, proposals: List[Dict[str, Any]]) -> Tuple[bool, str, int]:
+        if not proposals:
+            return False, "Kein Vorschlag zum Übernehmen vorhanden.", 0
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        inserted = 0
+        with self._connect() as conn:
+            for p in proposals:
+                # Manuelle / bestätigte Ausnahme-Einträge niemals blind überschreiben
+                existing = conn.execute(
+                    "SELECT id, source FROM shift_plan_entries WHERE plan_date = ? AND shift_band = ? AND employee_id = ?",
+                    (p["plan_date"], p["shift_band"], int(p["employee_id"])),
+                ).fetchone()
+                if existing and existing["source"] in ("manual", "exception", "moved"):
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO shift_plan_entries (
+                        plan_date, shift_band, bereich, subdept, employee_id, source,
+                        note, updated_at, cover_start, cover_end, coverage_state, is_exception
+                    ) VALUES (?, ?, ?, ?, ?, 'auto', ?, ?, ?, ?, ?, 0)
+                    ON CONFLICT(plan_date, shift_band, employee_id) DO UPDATE SET
+                        bereich=excluded.bereich, subdept=excluded.subdept, note=excluded.note,
+                        updated_at=excluded.updated_at, cover_start=excluded.cover_start,
+                        cover_end=excluded.cover_end, coverage_state=excluded.coverage_state
+                    """,
+                    (
+                        p["plan_date"],
+                        p["shift_band"],
+                        p.get("bereich") or "Bereich 1",
+                        p.get("subdept") or "",
+                        int(p["employee_id"]),
+                        p.get("note") or "Vorplanung",
+                        now,
+                        p.get("cover_start") or "",
+                        p.get("cover_end") or "",
+                        p.get("coverage_state") or "full",
+                    ),
+                )
+                inserted += 1
+            self._write_audit(conn, actor_username, "SHIFT_PLAN_SAVE", "shift_plan", None, f"{inserted} Einträge", "Vorplanung übernommen (manuelle Einträge geschützt)")
+        return True, f"{inserted} Vorschlagseinträge übernommen (manuelle Einträge blieben unverändert).", inserted
+
+    # --- Urlaubsplanung, Resturlaub & Sperrzeiten ---
+    def list_leave_requests(self, location_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+        sql = """
+            SELECT lr.*, e.pos_nr, e.nachname, e.vorname, e.default_bereich, e.location_name, e.annual_leave_days
+            FROM leave_requests lr
+            JOIN employees e ON e.id = lr.employee_id
+            WHERE 1=1
+        """
+        params: List[Any] = []
+        if location_filter and location_filter != "Alle":
+            sql += " AND e.location_name = ?"
+            params.append(location_filter)
+        sql += " ORDER BY lr.date_from DESC, lr.id DESC"
+        with self._connect() as conn:
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        # Resturlaub pro Mitarbeiter berechnen (genehmigte 'U'-Tage)
+        used_by_emp: Dict[int, float] = {}
+        for r in rows:
+            if r.get("leave_type") == "U" and r.get("status") == "genehmigt":
+                eid = int(r["employee_id"])
+                used_by_emp[eid] = used_by_emp.get(eid, 0.0) + float(r.get("days_count") or 0.0)
+        for r in rows:
+            eid = int(r["employee_id"])
+            annual = float(r.get("annual_leave_days", 30.0) or 30.0)
+            r["remaining_leave_days"] = round(annual - used_by_emp.get(eid, 0.0), 1)
+        return rows
+
+    def save_leave_request(
+        self,
+        actor_username: str,
+        employee_id: int,
+        leave_type: str,
+        date_from: str,
+        date_to: str,
+        status: str = "beantragt",
+        note: str = "",
+    ) -> Tuple[bool, str]:
+        d0 = datetime.strptime(date_from, "%Y-%m-%d").date()
+        d1 = datetime.strptime(date_to, "%Y-%m-%d").date()
+        if d1 < d0:
+            return False, "Bis-Datum liegt vor Von-Datum."
+        work_days = 0
+        cur = d0
+        while cur <= d1:
+            if cur.weekday() < 5:
+                work_days += 1
+            cur += timedelta(days=1)
+        days_cnt = float(max(1, work_days))
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            emp = conn.execute("SELECT nachname, vorname, default_bereich FROM employees WHERE id = ?", (int(employee_id),)).fetchone()
+            if not emp:
+                return False, "Mitarbeiter nicht gefunden."
+            blocks = conn.execute(
+                "SELECT * FROM leave_block_periods WHERE date_to >= ? AND date_from <= ? AND (bereich = 'Alle' OR bereich = ?)",
+                (date_from, date_to, emp["default_bereich"]),
+            ).fetchall()
+            if blocks and leave_type == "U" and status == "genehmigt":
+                return False, f"Urlaubssperrzeit aktiv ({blocks[0]['date_from']} bis {blocks[0]['date_to']}: {blocks[0]['reason']})."
+            conn.execute(
+                "INSERT INTO leave_requests (employee_id, leave_type, date_from, date_to, days_count, status, note, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (int(employee_id), leave_type, date_from, date_to, days_cnt, status, (note or "").strip(), now),
+            )
+            self._write_audit(conn, actor_username, "LEAVE_SAVE", "leave_request", int(employee_id), f"{emp['nachname']}, {emp['vorname']}", f"{leave_type} {date_from}..{date_to} ({status})")
+        return True, f"Eintrag ({leave_type}, {days_cnt:.0f} AT, {status}) gespeichert."
+
+    def update_leave_status(self, actor_username: str, req_id: int, new_status: str) -> Tuple[bool, str]:
+        if new_status not in ("beantragt", "genehmigt", "abgelehnt"):
+            return False, "Ungültiger Status."
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM leave_requests WHERE id = ?", (int(req_id),)).fetchone()
+            if not row:
+                return False, "Antrag nicht gefunden."
+            conn.execute("UPDATE leave_requests SET status = ?, updated_at = ? WHERE id = ?", (new_status, now, int(req_id)))
+            self._write_audit(conn, actor_username, "LEAVE_SAVE", "leave_request", int(req_id), f"Antrag #{req_id}", f"Status -> {new_status}")
+        return True, f"Status auf '{new_status}' gesetzt."
+
+    def list_leave_block_periods(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM leave_block_periods ORDER BY date_from DESC").fetchall()]
+
+    def add_leave_block_period(self, actor_username: str, bereich: str, date_from: str, date_to: str, reason: str) -> Tuple[bool, str]:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO leave_block_periods (bereich, date_from, date_to, reason, created_at) VALUES (?, ?, ?, ?, ?)",
+                ((bereich or "Alle").strip(), date_from, date_to, (reason or "").strip(), now),
+            )
+            self._write_audit(conn, actor_username, "BLOCK_PERIOD_SAVE", "leave_block_period", None, bereich, f"Sperrzeit {date_from}..{date_to}: {reason}")
+        return True, "Urlaubssperrzeit gespeichert."
+
+    # --- Schlüsselbewegungshistorie (Ausgabe / Rücknahme / Sperre / Verlust) ---
+    def record_key_movement(
+        self,
+        actor_username: str,
+        key_id: int,
+        action: str,
+        employee_label: str,
+        tour_ref: str = "",
+        seal_code: str = "",
+        note: str = "",
+    ) -> Tuple[bool, str]:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            k = conn.execute("SELECT * FROM assets WHERE id = ?", (int(key_id),)).fetchone()
+            if not k:
+                return False, "Schlüssel nicht gefunden."
+            conn.execute("UPDATE assets SET status = ? WHERE id = ?", (action, int(key_id)))
+            conn.execute(
+                "INSERT INTO key_movements (key_id, key_code, key_name, action, employee_label, tour_ref, seal_code, note, occurred_at, actor_username) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(key_id),
+                    str(k["serial_number"] or ""),
+                    str(k["name"] or ""),
+                    action,
+                    (employee_label or "").strip(),
+                    (tour_ref or "").strip(),
+                    (seal_code or "").strip(),
+                    (note or "").strip(),
+                    now,
+                    actor_username,
+                ),
+            )
+            self._write_audit(conn, actor_username, "KEY_HANDOVER", "asset", int(key_id), str(k["name"]), f"{action} · MA: {employee_label} · Tour: {tour_ref}")
+        return True, f"Bewegung '{action}' für '{k['name']}' verbucht."
+
+    def list_key_movements(self, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM key_movements ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()]

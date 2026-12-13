@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -296,11 +298,21 @@ class HandoverModuleWidget(QWidget):
         form.addRow("Vorgangsstatus:", self.status_cb)
         layout.addLayout(form)
 
+        self.key_select_cb = QComboBox()
+        form.addRow("Schlüssel / Bestandsobjekt:", self.key_select_cb)
+        self.btn_book = QPushButton("Bewegung verbuchen")
+        self.btn_book.clicked.connect(self._on_book_clicked)
+        layout.addWidget(self.btn_book)
+        self.on_book_cb = None
+        self.history_table = QTableWidget(0, 6)
+        self.history_table.setHorizontalHeaderLabels(["Zeitpunkt", "Schlüssel / Objekt", "Aktion", "Mitarbeiter", "Tour", "Plombe / Hinweis"])
+        self.history_table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(QLabel("Bewegungshistorie:"))
+        layout.addWidget(self.history_table, 1)
         self.mode_info_lbl = QLabel("")
         self.mode_info_lbl.setStyleSheet("color: #475569; font-size: 12px;")
         layout.addWidget(self.mode_info_lbl)
         self.set_dynamic_labels(main_asset_label, serial_field_label, require_item_scan_on_return)
-        layout.addStretch()
 
     def set_dynamic_labels(self, main_asset_label: str, serial_field_label: str, require_item_scan: bool) -> None:
         self.main_asset_label = main_asset_label or "Hauptobjekt"
@@ -335,3 +347,41 @@ class HandoverModuleWidget(QWidget):
             parent=self,
         )
         dlg.exec()
+
+    def load_keys_and_history(self, keys: List[Dict[str, Any]], movements: List[Dict[str, Any]]) -> None:
+        self.key_select_cb.clear()
+        for k in keys or []:
+            lbl = f"{k.get('serial_number') or ''} – {k.get('name') or ''} [{k.get('status') or ''}]".strip(" –")
+            self.key_select_cb.addItem(lbl, k.get("id"))
+        self.history_table.setRowCount(len(movements or []))
+        for r_idx, m in enumerate(movements or []):
+            vals = [
+                str(m.get("occurred_at") or ""),
+                f"{m.get('key_code') or ''} {m.get('key_name') or ''}".strip(),
+                str(m.get("action") or ""),
+                str(m.get("employee_label") or ""),
+                str(m.get("tour_ref") or ""),
+                f"{m.get('seal_code') or ''} {m.get('note') or ''}".strip(),
+            ]
+            for c_idx, txt in enumerate(vals):
+                self.history_table.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+        self.history_table.resizeColumnsToContents()
+        for col in range(self.history_table.columnCount()):
+            if self.history_table.columnWidth(col) < 130:
+                self.history_table.setColumnWidth(col, 130)
+
+    def _on_book_clicked(self) -> None:
+        if self.on_book_cb is None:
+            return
+        kid = self.key_select_cb.currentData()
+        if kid is None:
+            QMessageBox.warning(self, "Ausgabe / Rücknahme", "Bitte zuerst einen Schlüssel / ein Objekt auswählen.")
+            return
+        self.on_book_cb(
+            int(kid),
+            self.status_cb.currentText(),
+            self.badge_scan_edit.text().strip(),
+            self.tour_combo.currentText() if self.assign_tour_chk.isChecked() else "",
+            self.seal_scan_edit.text().strip(),
+            self.asset_scan_edit.text().strip(),
+        )

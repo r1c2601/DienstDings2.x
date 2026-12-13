@@ -45,6 +45,7 @@ from ui_dialogs import (
     AuthSessionManager,
     BulkAbsenceDialog,
     BulkClockOutDialog,
+    BulkEmployeeEditDialog,
     BulkShiftDialog,
     CsvExportComposerDialog,
     EditEntryDialog,
@@ -56,6 +57,7 @@ from ui_v2_modules import (
     EmployeeMatrixTabWidget,
     FleetManagerWidget,
     KeyManagementWidget,
+    PlanningV2WorkbenchWidget,
     PlanningWidget,
     TourPlanningWidget,
 )
@@ -114,7 +116,10 @@ class MainWindow(QMainWindow):
             on_delete_entry_cb=self._on_delete_plan_entry,
             on_filter_changed_cb=self._load_planning_table,
         )
-        self.stack.addWidget(self.planning_widget)                 # 0: Dienst-/Urlaubsplanung
+        self.planning_v2 = PlanningV2WorkbenchWidget(
+            self.repo, self._actor, self._cur_loc, self._ensure_unlocked, self._load_audit_table
+        )
+        self.stack.addWidget(self.planning_v2)                     # 0: Dienst-/Urlaubsplanung
         self.tour_widget = TourPlanningWidget(
             on_save_tour_cb=self._on_save_tour,
             on_delete_tour_cb=self._on_delete_tour,
@@ -128,6 +133,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.fleet_widget)                    # 2: Fuhrparkverwaltung
         self.stack.addWidget(self._build_time_tracking_tabs())     # 3: Zeiterfassung (Tabs: Tageserfassung & Monatsübersicht)
         self.handover_widget = HandoverModuleWidget(app_title=self.repo.get_app_title())
+        self.handover_widget.on_book_cb = self._on_book_key_movement
         self.stack.addWidget(self.handover_widget)                 # 4: Ausgabe / Rücknahme
         self.keys_widget = KeyManagementWidget(
             on_save_key_cb=self._on_save_key,
@@ -370,7 +376,18 @@ class MainWindow(QMainWindow):
 
     def _load_keys_widget(self) -> None:
         if hasattr(self, "keys_widget"):
-            self.keys_widget.load_keys(self.repo.list_keys())
+            ks = self.repo.list_keys()
+            self.keys_widget.load_keys(ks)
+            if hasattr(self, "handover_widget"):
+                self.handover_widget.load_keys_and_history(ks, self.repo.list_key_movements())
+
+    def _on_book_key_movement(self, key_id: int, action: str, emp_lbl: str, tour_ref: str, seal_code: str, note: str) -> None:
+        if not self._ensure_unlocked():
+            return
+        ok, msg = self.repo.record_key_movement(self._actor(), key_id, action, emp_lbl, tour_ref, seal_code, note)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Ausgabe / Rücknahme", msg)
+        if ok:
+            self._refresh_all()
 
     def _on_save_key(self, data: Dict[str, Any], kid: Optional[int]) -> None:
         ok, msg = self.repo.create_or_update_key(self._actor(), data, key_id=kid)
@@ -669,16 +686,21 @@ class MainWindow(QMainWindow):
         btn_edit.clicked.connect(self._on_edit_emp)
         btn_del = QPushButton("Löschen")
         btn_del.clicked.connect(self._on_del_emp)
+        btn_bulk_emp = QPushButton("Massenbearbeitung")
+        btn_bulk_emp.clicked.connect(self._on_bulk_edit_emp)
         btn_csv_imp = QPushButton("CSV importieren")
         btn_csv_imp.clicked.connect(self._on_import_emp_csv)
         top.addWidget(btn_add)
         top.addWidget(btn_edit)
+        top.addWidget(btn_bulk_emp)
         top.addWidget(btn_del)
         top.addWidget(btn_csv_imp)
         top.addStretch()
         layout.addLayout(top)
 
         self.emp_table = QTableWidget(0, 8)
+        self.emp_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.emp_table.setSelectionMode(QTableWidget.ExtendedSelection)
         self.emp_table.setHorizontalHeaderLabels(["PNr", "Seriennummer PSA", "Nachname", "Vorname", "Wochenstd.", "Bereich", "Unterabteilung", "Standort"])
         layout.addWidget(self.emp_table, 1)
         return page
@@ -695,6 +717,8 @@ class MainWindow(QMainWindow):
                 it.setData(Qt.UserRole, e["id"])
                 self.emp_table.setItem(r_idx, c_idx, it)
         self.emp_table.resizeColumnsToContents()
+        for col_i in range(self.emp_table.columnCount()):
+            self.emp_table.setColumnWidth(col_i, max(125, self.emp_table.columnWidth(col_i) + 18))
 
     def _load_matrix_tab(self) -> None:
         if not hasattr(self, "matrix_tab"):
@@ -717,6 +741,8 @@ class MainWindow(QMainWindow):
         return out
 
     def _load_planning_table(self) -> None:
+        if hasattr(self, "planning_v2"):
+            self.planning_v2.reload_all()
         if not hasattr(self, "planning_widget"):
             return
         emps = self.repo.list_employees(include_inactive=False, location_filter=self._cur_loc())
@@ -1222,3 +1248,38 @@ class MainWindow(QMainWindow):
             (QMessageBox.information if ok else QMessageBox.warning)(self, "Unterabteilung", msg)
             self._load_areas_lists()
             self._load_planning_table()
+
+    def _ensure_unlocked(self) -> bool:
+        if self.auth.is_valid():
+            return True
+        u = self.auth.require_auth(self, "Status ist gesperrt. Bitte anmelden, um Änderungen durchzuführen.")
+        if u:
+            self.session_lbl.setText(f"Status: Aktiv ({u['username']} · {ROLE_LABELS.get(u['role'], u['role'])})")
+            return True
+        return False
+
+    def _on_bulk_edit_emp(self) -> None:
+        if not self._ensure_unlocked():
+            return
+        rows = sorted({idx.row() for idx in self.emp_table.selectedIndexes()})
+        ids: List[int] = []
+        for r in rows:
+            it = self.emp_table.item(r, 0)
+            if it and it.data(Qt.UserRole) is not None:
+                ids.append(int(it.data(Qt.UserRole)))
+        if not ids:
+            QMessageBox.information(self, "Massenbearbeitung", "Bitte zuerst mindestens einen Mitarbeiter markieren (Strg/Umschalt).")
+            return
+        dlg = BulkEmployeeEditDialog(
+            len(ids),
+            self.repo.get_department_names(),
+            self.repo.get_location_names(),
+            self._subdepts_map(),
+            parent=self,
+        )
+        if dlg.exec() == BulkEmployeeEditDialog.Accepted:
+            updates = dlg.get_selected_updates()
+            ok, msg, _ = self.repo.bulk_update_employees(self._actor(), ids, updates)
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Massenbearbeitung", msg)
+            if ok:
+                self._refresh_all()
