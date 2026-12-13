@@ -107,7 +107,13 @@ class MainWindow(QMainWindow):
         sb_layout.addWidget(self.loc_filter_cb)
 
         self.stack = QStackedWidget()
-        self.planning_widget = PlanningWidget()
+        self.planning_widget = PlanningWidget(
+            on_auto_propose_cb=self._on_auto_propose_plan,
+            on_manual_assign_cb=self._on_manual_assign_plan,
+            on_move_entry_cb=self._on_move_plan_entry,
+            on_delete_entry_cb=self._on_delete_plan_entry,
+            on_filter_changed_cb=self._load_planning_table,
+        )
         self.stack.addWidget(self.planning_widget)                 # 0: Dienst-/Urlaubsplanung
         self.tour_widget = TourPlanningWidget(
             on_save_tour_cb=self._on_save_tour,
@@ -669,8 +675,8 @@ class MainWindow(QMainWindow):
         top.addStretch()
         layout.addLayout(top)
 
-        self.emp_table = QTableWidget(0, 7)
-        self.emp_table.setHorizontalHeaderLabels(["PNr", "Seriennummer PSA", "Nachname", "Vorname", "Wochenstd.", "Bereich", "Standort"])
+        self.emp_table = QTableWidget(0, 8)
+        self.emp_table.setHorizontalHeaderLabels(["PNr", "Seriennummer PSA", "Nachname", "Vorname", "Wochenstd.", "Bereich", "Unterabteilung", "Standort"])
         layout.addWidget(self.emp_table, 1)
         return page
 
@@ -680,7 +686,7 @@ class MainWindow(QMainWindow):
         emps = self.repo.list_employees(include_inactive=True, location_filter=self._cur_loc())
         self.emp_table.setRowCount(len(emps))
         for r_idx, e in enumerate(emps):
-            vals = [str(e.get("pos_nr") or ""), str(e.get("psa_serial") or ""), str(e.get("nachname") or ""), str(e.get("vorname") or ""), str(e.get("wochenstunden") or 40.0), str(e.get("default_bereich") or ""), str(e.get("location_name") or "")]
+            vals = [str(e.get("pos_nr") or ""), str(e.get("psa_serial") or ""), str(e.get("nachname") or ""), str(e.get("vorname") or ""), str(e.get("wochenstunden") or 40.0), str(e.get("default_bereich") or ""), str(e.get("default_subdept") or ""), str(e.get("location_name") or "")]
             for c_idx, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
                 it.setData(Qt.UserRole, e["id"])
@@ -698,26 +704,97 @@ class MainWindow(QMainWindow):
         self._load_matrix_tab()
         self._load_audit_table()
 
+    def _subdepts_map(self) -> Dict[str, List[str]]:
+        out: Dict[str, List[str]] = {}
+        for row in self.repo.list_subdepartments():
+            b_name = (row.get("department_name") or "").strip()
+            s_name = (row.get("name") or "").strip()
+            if b_name and s_name:
+                out.setdefault(b_name, []).append(s_name)
+        return out
+
     def _load_planning_table(self) -> None:
         if not hasattr(self, "planning_widget"):
             return
         emps = self.repo.list_employees(include_inactive=False, location_filter=self._cur_loc())
-        tbl = self.planning_widget.plan_table
-        tbl.setRowCount(len(emps))
-        for r_idx, e in enumerate(emps):
-            vals = [
-                str(e.get("pos_nr") or ""),
-                f"{e.get('nachname')}, {e.get('vorname')}",
-                str(e.get("location_name") or ""),
-                str(e.get("default_bereich") or ""),
-                "Bereit für Dienst-/Urlaubsplanung",
-            ]
-            for c_idx, txt in enumerate(vals):
-                tbl.setItem(r_idx, c_idx, QTableWidgetItem(txt))
-        tbl.resizeColumnsToContents()
+        self.planning_widget.configure_options(
+            self.repo.get_department_names(),
+            self._subdepts_map(),
+            emps,
+        )
+        p_date = self.planning_widget.plan_date.date().toString("yyyy-MM-dd")
+        p_band = self.planning_widget.shift_band_cb.currentData() or "F"
+        rows = self.repo.list_shift_plan_entries(p_date, shift_band=p_band, location_filter=self._cur_loc())
+        self.planning_widget.load_plan_rows(rows)
+
+    def _on_auto_propose_plan(self, plan_date: str, shift_band: str, bereich: str, subdept: str) -> None:
+        res = self.repo.suggest_shift_plan_candidates(
+            plan_date,
+            shift_band,
+            bereich,
+            subdept=subdept,
+            location_filter=self._cur_loc(),
+        )
+        cands = res.get("candidates") or []
+        for c in cands:
+            target_b = c.get("default_bereich") if bereich == "Alle" else bereich
+            target_s = c.get("default_subdept") if not subdept else subdept
+            self.repo.upsert_shift_plan_entry(
+                self._actor(),
+                plan_date,
+                shift_band,
+                int(c["employee_id"]),
+                target_b or "",
+                subdept=target_s or "",
+                source="auto",
+                note=c.get("note") or "Vorplanung",
+            )
+        self._load_planning_table()
+        self._load_audit_table()
+        info_txt = f"{len(cands)} Mitarbeitende für {plan_date} ({shift_band}) in die Vorplanung übernommen."
+        if res.get("notes"):
+            info_txt += "\n\nHinweise:\n• " + "\n• ".join(res["notes"][:8])
+        QMessageBox.information(self, "Vorplanung", info_txt)
+
+    def _on_manual_assign_plan(self, plan_date: str, shift_band: str, emp_id: int, bereich: str, subdept: str) -> None:
+        ok, msg = self.repo.upsert_shift_plan_entry(
+            self._actor(),
+            plan_date,
+            shift_band,
+            emp_id,
+            bereich,
+            subdept=subdept,
+            source="manual",
+            note="Händisch eingefügt",
+        )
+        if not ok:
+            QMessageBox.warning(self, "Dienstplanung", msg)
+        self._load_planning_table()
+        self._load_audit_table()
+
+    def _on_move_plan_entry(self, entry: Dict[str, Any], target_bereich: str, target_subdept: str) -> None:
+        ok, msg = self.repo.upsert_shift_plan_entry(
+            self._actor(),
+            str(entry.get("plan_date") or ""),
+            str(entry.get("shift_band") or "F"),
+            int(entry["employee_id"]),
+            target_bereich,
+            subdept=target_subdept,
+            source="moved",
+            note=f"Verschoben nach {target_bereich}/{target_subdept}".strip("/"),
+        )
+        if not ok:
+            QMessageBox.warning(self, "Dienstplanung", msg)
+        self._load_planning_table()
+        self._load_audit_table()
+
+    def _on_delete_plan_entry(self, plan_entry_id: int) -> None:
+        self.repo.delete_shift_plan_entry(self._actor(), plan_entry_id)
+        self._load_planning_table()
+        self._load_audit_table()
 
     def _on_add_emp(self) -> None:
-        dlg = EmployeeDialog(self.repo.get_department_names(), standorte=self.repo.get_location_names(), parent=self)
+        dlg = EmployeeDialog(self.repo.get_department_names(), standorte=self.repo.get_location_names(), subdepts_by_bereich=self._subdepts_map(), parent=self)
         if dlg.exec() == EmployeeDialog.Accepted:
             self.repo.create_employee(
                 self._actor(),
@@ -729,6 +806,7 @@ class MainWindow(QMainWindow):
                     "wochenstunden": dlg.wstd_spin.value(),
                     "abwesenheitsstunden": dlg.astd_spin.value(),
                     "default_bereich": dlg.bereich_cb.currentText(),
+                    "default_subdept": dlg.subdept_cb.currentText().strip(),
                     "location_name": dlg.loc_cb.currentText(),
                     "weekday_windows": dlg.get_weekday_windows(),
                 },
@@ -749,6 +827,7 @@ class MainWindow(QMainWindow):
             standorte=self.repo.get_location_names(),
             emp=emp,
             weekday_windows=cur_windows,
+            subdepts_by_bereich=self._subdepts_map(),
             parent=self,
         )
         if dlg.exec() == EmployeeDialog.Accepted:
@@ -763,6 +842,7 @@ class MainWindow(QMainWindow):
                     "wochenstunden": dlg.wstd_spin.value(),
                     "abwesenheitsstunden": dlg.astd_spin.value(),
                     "default_bereich": dlg.bereich_cb.currentText(),
+                    "default_subdept": dlg.subdept_cb.currentText().strip(),
                     "location_name": dlg.loc_cb.currentText(),
                     "is_active": emp["is_active"],
                     "weekday_windows": dlg.get_weekday_windows(),
@@ -806,6 +886,28 @@ class MainWindow(QMainWindow):
         self.dept_table.setHorizontalHeaderLabels(["Bereich", "ID"])
         layout.addWidget(self.dept_table, 1)
 
+        sub_row = QHBoxLayout()
+        self.sub_parent_cb = QComboBox()
+        self.new_subdept_edit = QLineEdit()
+        self.new_subdept_edit.setPlaceholderText("Freie Unterabteilung unter Bereich (ohne Vorbefüllung)...")
+        btn_sub_add = QPushButton("Unterabteilung hinzufügen")
+        btn_sub_add.clicked.connect(self._on_add_subdept)
+        btn_sub_ren = QPushButton("Umbenennen")
+        btn_sub_ren.clicked.connect(self._on_rename_subdept)
+        btn_sub_del = QPushButton("Löschen")
+        btn_sub_del.clicked.connect(self._on_delete_subdept)
+        sub_row.addWidget(QLabel("Unter Bereich:"))
+        sub_row.addWidget(self.sub_parent_cb)
+        sub_row.addWidget(self.new_subdept_edit, 1)
+        sub_row.addWidget(btn_sub_add)
+        sub_row.addWidget(btn_sub_ren)
+        sub_row.addWidget(btn_sub_del)
+        layout.addLayout(sub_row)
+
+        self.subdept_table = QTableWidget(0, 2)
+        self.subdept_table.setHorizontalHeaderLabels(["Übergeordneter Bereich", "Unterabteilung"])
+        layout.addWidget(self.subdept_table, 1)
+
         row2 = QHBoxLayout()
         self.new_loc_edit = QLineEdit()
         self.new_loc_edit.setPlaceholderText("Neuer Standort (optional)...")
@@ -838,6 +940,24 @@ class MainWindow(QMainWindow):
             self.dept_table.setItem(r_idx, 0, it_n)
             self.dept_table.setItem(r_idx, 1, QTableWidgetItem(str(d["id"])))
         self.dept_table.resizeColumnsToContents()
+        if hasattr(self, 'sub_parent_cb'):
+            cur_pid = self.sub_parent_cb.currentData()
+            self.sub_parent_cb.clear()
+            for d in depts:
+                self.sub_parent_cb.addItem(str(d.get('name') or ''), d['id'])
+            if cur_pid is not None:
+                pidx = self.sub_parent_cb.findData(cur_pid)
+                if pidx >= 0:
+                    self.sub_parent_cb.setCurrentIndex(pidx)
+        if hasattr(self, 'subdept_table'):
+            subs = self.repo.list_subdepartments()
+            self.subdept_table.setRowCount(len(subs))
+            for r_idx, s in enumerate(subs):
+                it_b = QTableWidgetItem(str(s.get('department_name') or ''))
+                it_b.setData(Qt.UserRole, s['id'])
+                self.subdept_table.setItem(r_idx, 0, it_b)
+                self.subdept_table.setItem(r_idx, 1, QTableWidgetItem(str(s.get('name') or '')))
+            self.subdept_table.resizeColumnsToContents()
 
         locs = self.repo.list_locations()
         self.loc_table.setRowCount(len(locs))
@@ -1027,3 +1147,41 @@ class MainWindow(QMainWindow):
         ok, msg = self.repo.save_crew_compatibility_pair(self._actor(), a_id, b_id, state, reason)
         (QMessageBox.information if ok else QMessageBox.warning)(self, "Kompatibilitätsmatrix", msg)
         self._load_audit_table()
+
+    def _on_add_subdept(self) -> None:
+        dept_id = self.sub_parent_cb.currentData()
+        if dept_id is None:
+            QMessageBox.warning(self, "Unterabteilung", "Bitte zuerst einen Bereich auswählen.")
+            return
+        ok, msg = self.repo.create_subdepartment(self._actor(), int(dept_id), self.new_subdept_edit.text())
+        if ok:
+            self.new_subdept_edit.clear()
+            self._load_areas_lists()
+            self._load_planning_table()
+        else:
+            QMessageBox.warning(self, "Unterabteilung", msg)
+
+    def _on_rename_subdept(self) -> None:
+        rows = sorted({idx.row() for idx in self.subdept_table.selectedIndexes()})
+        if not rows:
+            return
+        sid = int(self.subdept_table.item(rows[0], 0).data(Qt.UserRole))
+        old_name = self.subdept_table.item(rows[0], 1).text()
+        new_name, ok_dlg = QInputDialog.getText(self, "Unterabteilung umbenennen", "Neuer Name:", text=old_name)
+        if ok_dlg and new_name.strip():
+            ok, msg = self.repo.rename_subdepartment(self._actor(), sid, new_name.strip())
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Unterabteilung", msg)
+            self._load_areas_lists()
+            self._load_planning_table()
+
+    def _on_delete_subdept(self) -> None:
+        rows = sorted({idx.row() for idx in self.subdept_table.selectedIndexes()})
+        if not rows:
+            return
+        sid = int(self.subdept_table.item(rows[0], 0).data(Qt.UserRole))
+        sname = self.subdept_table.item(rows[0], 1).text()
+        if QMessageBox.question(self, "Unterabteilung löschen", f"Unterabteilung '{sname}' wirklich löschen?") == QMessageBox.Yes:
+            ok, msg = self.repo.delete_subdepartment(self._actor(), sid)
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Unterabteilung", msg)
+            self._load_areas_lists()
+            self._load_planning_table()

@@ -1,10 +1,11 @@
 from typing import Any, Callable, Dict, List, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
@@ -541,10 +542,26 @@ class KeyManagementWidget(QWidget):
 
 
 class PlanningWidget(QWidget):
-    """Dienst- & Urlaubsplanung: Schicht- und Abwesenheitsübersicht."""
+    """Dienst- & Urlaubsplanung: Orientierungs-Vorplanung (Bereich/Unterabteilung + F/S/N) & freies Nachschieben/Verschieben."""
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        on_auto_propose_cb=None,
+        on_manual_assign_cb=None,
+        on_move_entry_cb=None,
+        on_delete_entry_cb=None,
+        on_filter_changed_cb=None,
+        parent=None,
+    ):
         super().__init__(parent)
+        self._on_auto_propose_cb = on_auto_propose_cb
+        self._on_manual_assign_cb = on_manual_assign_cb
+        self._on_move_entry_cb = on_move_entry_cb
+        self._on_delete_entry_cb = on_delete_entry_cb
+        self._on_filter_changed_cb = on_filter_changed_cb
+        self._subdepts_by_bereich: Dict[str, List[str]] = {}
+        self._plan_rows: List[Dict[str, Any]] = []
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(10)
@@ -554,20 +571,234 @@ class PlanningWidget(QWidget):
         layout.addWidget(title)
 
         top = QHBoxLayout()
+        self.plan_date = QDateEdit(QDate.currentDate())
+        self.plan_date.setCalendarPopup(True)
+        self.plan_date.dateChanged.connect(lambda _d: self._trigger_reload())
+
+        self.shift_band_cb = QComboBox()
+        self.shift_band_cb.addItem("Früh (F)", "F")
+        self.shift_band_cb.addItem("Spät (S)", "S")
+        self.shift_band_cb.addItem("Nacht (N)", "N")
+        self.shift_band_cb.currentIndexChanged.connect(lambda _i: self._trigger_reload())
+
+        self.bereich_cb = QComboBox()
+        self.bereich_cb.addItem("Alle")
+        self.bereich_cb.currentTextChanged.connect(self._on_bereich_changed)
+
+        self.subdept_cb = QComboBox()
+        self.subdept_cb.addItem("Alle")
+
         self.absence_type_cb = QComboBox()
         self.absence_type_cb.addItems(ABWESENHEITS_TYPEN)
-        self.shift_band_cb = QComboBox()
-        self.shift_band_cb.addItems(["Früh (F)", "Spät (S)", "Nacht (N)", "Abwesenheit"])
-        top.addWidget(QLabel("Schichtband:"))
+
+        btn_auto = QPushButton("Vorplanung vorschlagen & übernehmen")
+        btn_auto.clicked.connect(self._emit_auto_propose)
+
+        top.addWidget(QLabel("Tag:"))
+        top.addWidget(self.plan_date)
+        top.addWidget(QLabel("Schicht:"))
         top.addWidget(self.shift_band_cb)
-        top.addWidget(QLabel("Abwesenheit:"))
-        top.addWidget(self.absence_type_cb)
-        top.addStretch()
+        top.addWidget(QLabel("Bereich:"))
+        top.addWidget(self.bereich_cb)
+        top.addWidget(QLabel("Unterabteilung:"))
+        top.addWidget(self.subdept_cb)
+        top.addWidget(btn_auto)
         layout.addLayout(top)
 
-        self.plan_table = QTableWidget(0, 5)
-        self.plan_table.setHorizontalHeaderLabels(["Personal-Nr.", "Mitarbeiter", "Standort", "Standard-Bereich", "Planung / Status"])
+        manual_box = QGroupBox("Händisch nachschieben / zwischen Abteilungen verschieben (z. B. Fahrer oder Post → Hauptkasse)")
+        m_row = QHBoxLayout(manual_box)
+        self.manual_emp_cb = QComboBox()
+        self.target_bereich_cb = QComboBox()
+        self.target_bereich_cb.currentTextChanged.connect(self._on_target_bereich_changed)
+        self.target_subdept_cb = QComboBox()
+        self.target_subdept_cb.setEditable(True)
+
+        btn_add_manual = QPushButton("Händisch einfügen")
+        btn_add_manual.clicked.connect(self._emit_manual_assign)
+        btn_move = QPushButton("Markierten Eintrag verschieben")
+        btn_move.clicked.connect(self._emit_move_selected)
+        btn_del = QPushButton("Aus Plan entfernen")
+        btn_del.clicked.connect(self._emit_delete_selected)
+
+        m_row.addWidget(QLabel("MA:"))
+        m_row.addWidget(self.manual_emp_cb, 1)
+        m_row.addWidget(QLabel("Ziel-Bereich:"))
+        m_row.addWidget(self.target_bereich_cb)
+        m_row.addWidget(QLabel("Ziel-Unterabteilung:"))
+        m_row.addWidget(self.target_subdept_cb)
+        m_row.addWidget(btn_add_manual)
+        m_row.addWidget(btn_move)
+        m_row.addWidget(btn_del)
+        layout.addWidget(manual_box)
+
+        hint = QLabel(
+            "Bereich und Unterabteilung dienen bei der automatischen Vorplanung nur als Orientierung "
+            "(inkl. F/S/N-Verfügbarkeit und Kompatibilitätsmatrix). Jeder Mitarbeitende kann jederzeit händisch "
+            "dazugeschoben oder in eine andere Unterabteilung verschoben werden."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #475569; font-size: 12px;")
+        layout.addWidget(hint)
+
+        self.plan_table = QTableWidget(0, 7)
+        self.plan_table.setHorizontalHeaderLabels([
+            "Schicht",
+            "Bereich",
+            "Unterabteilung",
+            "Personal-Nr.",
+            "Mitarbeiter",
+            "Stamm-Zuordnung",
+            "Quelle / Hinweis",
+        ])
+        self.plan_table.setSelectionBehavior(QTableWidget.SelectRows)
         layout.addWidget(self.plan_table, 1)
+
+    def configure_options(
+        self,
+        bereiche: List[str],
+        subdepts_by_bereich: Dict[str, List[str]],
+        employees: List[Dict[str, Any]],
+    ) -> None:
+        self._subdepts_by_bereich = dict(subdepts_by_bereich or {})
+
+        cur_b = self.bereich_cb.currentText() or "Alle"
+        self.bereich_cb.blockSignals(True)
+        self.bereich_cb.clear()
+        self.bereich_cb.addItem("Alle")
+        for b in (bereiche or []):
+            if b and b != "Alle":
+                self.bereich_cb.addItem(b)
+        idx = self.bereich_cb.findText(cur_b)
+        self.bereich_cb.setCurrentIndex(idx if idx >= 0 else 0)
+        self.bereich_cb.blockSignals(False)
+        self._refresh_filter_subdepts()
+
+        cur_tb = self.target_bereich_cb.currentText()
+        self.target_bereich_cb.blockSignals(True)
+        self.target_bereich_cb.clear()
+        self.target_bereich_cb.addItems(bereiche or ["Bereich 1"])
+        tidx = self.target_bereich_cb.findText(cur_tb)
+        if tidx >= 0:
+            self.target_bereich_cb.setCurrentIndex(tidx)
+        self.target_bereich_cb.blockSignals(False)
+        self._refresh_target_subdepts()
+
+        cur_eid = self.manual_emp_cb.currentData()
+        self.manual_emp_cb.clear()
+        for e in (employees or []):
+            stamm = f"{e.get('default_bereich') or ''}/{e.get('default_subdept') or ''}".strip("/")
+            self.manual_emp_cb.addItem(
+                f"{e.get('pos_nr') or ''} – {e.get('nachname')}, {e.get('vorname')} [{stamm}]".strip(" –"),
+                e["id"],
+            )
+        if cur_eid is not None:
+            eidx = self.manual_emp_cb.findData(cur_eid)
+            if eidx >= 0:
+                self.manual_emp_cb.setCurrentIndex(eidx)
+
+    def _on_bereich_changed(self, _txt: str) -> None:
+        self._refresh_filter_subdepts()
+        self._trigger_reload()
+
+    def _refresh_filter_subdepts(self) -> None:
+        sel = self.bereich_cb.currentText() or "Alle"
+        cur_s = self.subdept_cb.currentText() or "Alle"
+        self.subdept_cb.blockSignals(True)
+        self.subdept_cb.clear()
+        self.subdept_cb.addItem("Alle")
+        if sel == "Alle":
+            seen: List[str] = []
+            for lst in self._subdepts_by_bereich.values():
+                for s in lst:
+                    if s not in seen:
+                        seen.append(s)
+                        self.subdept_cb.addItem(s)
+        else:
+            for s in (self._subdepts_by_bereich.get(sel) or []):
+                self.subdept_cb.addItem(s)
+        idx = self.subdept_cb.findText(cur_s)
+        self.subdept_cb.setCurrentIndex(idx if idx >= 0 else 0)
+        self.subdept_cb.blockSignals(False)
+
+    def _on_target_bereich_changed(self, _txt: str) -> None:
+        self._refresh_target_subdepts()
+
+    def _refresh_target_subdepts(self) -> None:
+        sel = self.target_bereich_cb.currentText()
+        self.target_subdept_cb.blockSignals(True)
+        self.target_subdept_cb.clear()
+        self.target_subdept_cb.addItem("")
+        for s in (self._subdepts_by_bereich.get(sel) or []):
+            self.target_subdept_cb.addItem(s)
+        self.target_subdept_cb.blockSignals(False)
+
+    def _trigger_reload(self) -> None:
+        if self._on_filter_changed_cb:
+            self._on_filter_changed_cb()
+
+    def load_plan_rows(self, rows: List[Dict[str, Any]]) -> None:
+        self._plan_rows = list(rows or [])
+        self.plan_table.setRowCount(len(self._plan_rows))
+        for r_idx, r in enumerate(self._plan_rows):
+            stamm = f"{r.get('default_bereich') or ''}/{r.get('default_subdept') or ''}".strip("/")
+            vals = [
+                str(r.get("shift_band") or ""),
+                str(r.get("bereich") or ""),
+                str(r.get("subdept") or ""),
+                str(r.get("pos_nr") or ""),
+                f"{r.get('nachname') or ''}, {r.get('vorname') or ''}",
+                stamm,
+                str(r.get("note") or r.get("source") or ""),
+            ]
+            for c_idx, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                it.setData(Qt.UserRole, r.get("id"))
+                self.plan_table.setItem(r_idx, c_idx, it)
+        self.plan_table.resizeColumnsToContents()
+
+    def _emit_auto_propose(self) -> None:
+        if self._on_auto_propose_cb:
+            self._on_auto_propose_cb(
+                self.plan_date.date().toString("yyyy-MM-dd"),
+                self.shift_band_cb.currentData() or "F",
+                self.bereich_cb.currentText() or "Alle",
+                "" if self.subdept_cb.currentText() == "Alle" else self.subdept_cb.currentText(),
+            )
+
+    def _emit_manual_assign(self) -> None:
+        eid = self.manual_emp_cb.currentData()
+        if self._on_manual_assign_cb and eid is not None:
+            self._on_manual_assign_cb(
+                self.plan_date.date().toString("yyyy-MM-dd"),
+                self.shift_band_cb.currentData() or "F",
+                int(eid),
+                self.target_bereich_cb.currentText(),
+                self.target_subdept_cb.currentText().strip(),
+            )
+
+    def _emit_move_selected(self) -> None:
+        if not self._on_move_entry_cb:
+            return
+        rows = sorted({idx.row() for idx in self.plan_table.selectedIndexes()})
+        if not rows or rows[0] >= len(self._plan_rows):
+            return
+        rec = self._plan_rows[rows[0]]
+        self._on_move_entry_cb(
+            rec,
+            self.target_bereich_cb.currentText(),
+            self.target_subdept_cb.currentText().strip(),
+        )
+
+    def _emit_delete_selected(self) -> None:
+        if not self._on_delete_entry_cb:
+            return
+        rows = sorted({idx.row() for idx in self.plan_table.selectedIndexes()})
+        if not rows:
+            return
+        it = self.plan_table.item(rows[0], 0)
+        pid = it.data(Qt.UserRole) if it else None
+        if pid:
+            self._on_delete_entry_cb(int(pid))
 
 
 class EmployeeMatrixTabWidget(QWidget):

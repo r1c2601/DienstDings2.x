@@ -84,6 +84,7 @@ class EmployeeDialog(QDialog):
         standorte: Optional[List[str]] = None,
         emp: Optional[Dict[str, Any]] = None,
         weekday_windows: Optional[Dict[str, Dict[str, Any]]] = None,
+        subdepts_by_bereich: Optional[Dict[str, List[str]]] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -139,10 +140,15 @@ class EmployeeDialog(QDialog):
         self.astd_spin = QSpinBox()
         self.astd_spin.setRange(0, 24)
         self.astd_spin.setValue(int(float(emp.get("abwesenheitsstunden", 8) if emp else 8)))
+        self._subdepts_by_bereich = dict(subdepts_by_bereich or {})
         self.bereich_cb = QComboBox()
         self.bereich_cb.addItems(bereiche or ["Bereich 1"])
         if emp and emp.get("default_bereich"):
             self.bereich_cb.setCurrentText(emp["default_bereich"])
+        self.subdept_cb = QComboBox()
+        self.subdept_cb.setEditable(True)
+        self._reload_subdepts(emp.get("default_subdept") if emp else "")
+        self.bereich_cb.currentTextChanged.connect(lambda _t: self._reload_subdepts(""))
         self.loc_cb = QComboBox()
         self.loc_cb.addItem("")
         self.loc_cb.addItems(standorte or [])
@@ -155,6 +161,7 @@ class EmployeeDialog(QDialog):
         form.addRow("Wochenstunden:", self.wstd_spin)
         form.addRow("Abwesenheitsstd./Tag:", self.astd_spin)
         form.addRow("Standard-Bereich:", self.bereich_cb)
+        form.addRow("Unterabteilung / Abteilung:", self.subdept_cb)
         form.addRow("Standort:", self.loc_cb)
         layout.addLayout(form)
 
@@ -202,6 +209,18 @@ class EmployeeDialog(QDialog):
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
+
+    def _reload_subdepts(self, preselect: str = "") -> None:
+        cur_b = self.bereich_cb.currentText()
+        items = list(self._subdepts_by_bereich.get(cur_b) or [])
+        self.subdept_cb.blockSignals(True)
+        self.subdept_cb.clear()
+        self.subdept_cb.addItem("")
+        for s in items:
+            self.subdept_cb.addItem(s)
+        if preselect:
+            self.subdept_cb.setCurrentText(str(preselect))
+        self.subdept_cb.blockSignals(False)
 
     def get_weekday_windows(self) -> Dict[str, Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}

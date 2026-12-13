@@ -232,6 +232,7 @@ class DatabaseRepository:
                     wochenstunden REAL NOT NULL DEFAULT 40.0,
                     abwesenheitsstunden REAL NOT NULL DEFAULT 8.0,
                     default_bereich TEXT NOT NULL,
+                    default_subdept TEXT NOT NULL DEFAULT '',
                     location_name TEXT NOT NULL DEFAULT '',
                     psa_serial TEXT NOT NULL DEFAULT '',
                     is_active INTEGER NOT NULL DEFAULT 1,
@@ -279,6 +280,34 @@ class DatabaseRepository:
             emp_cols = {r[1] for r in conn.execute('PRAGMA table_info(employees)').fetchall()}
             if 'psa_serial' not in emp_cols:
                 conn.execute("ALTER TABLE employees ADD COLUMN psa_serial TEXT NOT NULL DEFAULT ''")
+            if 'default_subdept' not in emp_cols:
+                conn.execute("ALTER TABLE employees ADD COLUMN default_subdept TEXT NOT NULL DEFAULT ''")
+            conn.executescript(
+                '''
+                CREATE TABLE IF NOT EXISTS department_subitems (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    department_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(department_id, name),
+                    FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS shift_plan_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_date TEXT NOT NULL,
+                    shift_band TEXT NOT NULL CHECK(shift_band IN ('F', 'S', 'N')),
+                    bereich TEXT NOT NULL,
+                    subdept TEXT NOT NULL DEFAULT '',
+                    employee_id INTEGER NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    note TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(plan_date, shift_band, employee_id),
+                    FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
+                );
+                '''
+            )
             if conn.execute("SELECT COUNT(*) AS cnt FROM departments").fetchone()["cnt"] == 0:
                 for idx, area_name in enumerate(DEFAULT_AREAS, start=1):
                     conn.execute("INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)", (area_name, idx, now))
@@ -533,7 +562,7 @@ class DatabaseRepository:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO employees (pos_nr, nachname, vorname, wochenstunden, abwesenheitsstunden, default_bereich, location_name, psa_serial, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO employees (pos_nr, nachname, vorname, wochenstunden, abwesenheitsstunden, default_bereich, default_subdept, location_name, psa_serial, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     pos_nr,
                     nachname,
@@ -541,6 +570,7 @@ class DatabaseRepository:
                     float(data.get("wochenstunden", 40.0) or 40.0),
                     float(data.get("abwesenheitsstunden", 8.0) or 8.0),
                     (data.get("default_bereich") or "Bereich 1").strip(),
+                    (data.get("default_subdept") or "").strip(),
                     (data.get("location_name") or "").strip(),
                     psa_serial,
                     int(data.get("is_active", 1)),
@@ -574,7 +604,7 @@ class DatabaseRepository:
             if not nachname or not vorname:
                 return False, "Nachname und Vorname sind Pflichtfelder."
             conn.execute(
-                "UPDATE employees SET pos_nr = ?, nachname = ?, vorname = ?, wochenstunden = ?, abwesenheitsstunden = ?, default_bereich = ?, location_name = ?, psa_serial = ?, is_active = ? WHERE id = ?",
+                "UPDATE employees SET pos_nr = ?, nachname = ?, vorname = ?, wochenstunden = ?, abwesenheitsstunden = ?, default_bereich = ?, default_subdept = ?, location_name = ?, psa_serial = ?, is_active = ? WHERE id = ?",
                 (
                     pos_nr,
                     nachname,
@@ -582,6 +612,7 @@ class DatabaseRepository:
                     float(data.get("wochenstunden", old["wochenstunden"])),
                     float(data.get("abwesenheitsstunden", old["abwesenheitsstunden"])),
                     (data.get("default_bereich") or old["default_bereich"]).strip(),
+                    (data.get("default_subdept") if "default_subdept" in data else (old["default_subdept"] if "default_subdept" in old.keys() else "") or "").strip(),
                     (data.get("location_name") or old["location_name"]).strip(),
                     psa_serial,
                     int(data.get("is_active", old["is_active"])),
@@ -1289,3 +1320,223 @@ class DatabaseRepository:
             )
             self._write_audit(conn, actor_username, "EMP_UPDATE", "branch_crew_matrix", None, f"MA #{a_id} ↔ MA #{b_id}", f"Status: {st} ({clean_reason})")
         return True, "Kompatibilitätsmatrix gespeichert."
+
+    def list_subdepartments(self, department_id: Optional[int] = None, department_name: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            sql = """
+                SELECT s.*, d.name AS department_name
+                FROM department_subitems s
+                JOIN departments d ON d.id = s.department_id
+                WHERE 1=1
+            """
+            params: List[Any] = []
+            if department_id is not None:
+                sql += " AND s.department_id = ?"
+                params.append(int(department_id))
+            if department_name and department_name != "Alle":
+                sql += " AND d.name = ?"
+                params.append(department_name.strip())
+            sql += " ORDER BY d.name ASC, s.sort_order ASC, s.name ASC"
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def get_subdepartment_names(self, department_name: Optional[str] = None) -> List[str]:
+        rows = self.list_subdepartments(department_name=department_name)
+        seen: List[str] = []
+        for r in rows:
+            nm = (r.get("name") or "").strip()
+            if nm and nm not in seen:
+                seen.append(nm)
+        return seen
+
+    def create_subdepartment(self, actor_username: str, department_id: int, name: str) -> Tuple[bool, str]:
+        clean = (name or "").strip()
+        if not clean:
+            return False, "Name der Unterabteilung darf nicht leer sein."
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with self._connect() as conn:
+                dept = conn.execute("SELECT name FROM departments WHERE id = ?", (int(department_id),)).fetchone()
+                if not dept:
+                    return False, "Übergeordneter Bereich nicht gefunden."
+                cur = conn.execute(
+                    "INSERT INTO department_subitems (department_id, name, sort_order, created_at) VALUES (?, ?, 99, ?)",
+                    (int(department_id), clean, now),
+                )
+                self._write_audit(conn, actor_username, "SUBDEPT_CREATE", "department_subitem", cur.lastrowid, f"{dept['name']} / {clean}", f"Unterabteilung '{clean}' angelegt")
+            return True, f"Unterabteilung '{clean}' unter '{dept['name']}' angelegt."
+        except sqlite3.IntegrityError:
+            return False, f"Unterabteilung '{clean}' existiert in diesem Bereich bereits."
+
+    def rename_subdepartment(self, actor_username: str, subdept_id: int, new_name: str) -> Tuple[bool, str]:
+        clean = (new_name or "").strip()
+        if not clean:
+            return False, "Neuer Name darf nicht leer sein."
+        with self._connect() as conn:
+            row = conn.execute("SELECT name, department_id FROM department_subitems WHERE id = ?", (int(subdept_id),)).fetchone()
+            if not row:
+                return False, "Unterabteilung nicht gefunden."
+            old_name = row["name"]
+            try:
+                conn.execute("UPDATE department_subitems SET name = ? WHERE id = ?", (clean, int(subdept_id)))
+                conn.execute("UPDATE employees SET default_subdept = ? WHERE default_subdept = ?", (clean, old_name))
+                conn.execute("UPDATE shift_plan_entries SET subdept = ? WHERE subdept = ?", (clean, old_name))
+                self._write_audit(conn, actor_username, "SUBDEPT_RENAME", "department_subitem", int(subdept_id), clean, f"'{old_name}' -> '{clean}'")
+                return True, f"Unterabteilung '{old_name}' in '{clean}' umbenannt."
+            except sqlite3.IntegrityError:
+                return False, f"Unterabteilung '{clean}' existiert in diesem Bereich bereits."
+
+    def delete_subdepartment(self, actor_username: str, subdept_id: int) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT name FROM department_subitems WHERE id = ?", (int(subdept_id),)).fetchone()
+            if not row:
+                return False, "Unterabteilung nicht gefunden."
+            conn.execute("DELETE FROM department_subitems WHERE id = ?", (int(subdept_id),))
+            self._write_audit(conn, actor_username, "SUBDEPT_DELETE", "department_subitem", int(subdept_id), row["name"], "Unterabteilung gelöscht")
+        return True, f"Unterabteilung '{row['name']}' gelöscht."
+
+    # --- Dienstplanung (Orientierungs-Vorplanung + freies Nachschieben / Verschieben) ---
+    def suggest_shift_plan_candidates(
+        self,
+        plan_date: str,
+        shift_band: str,
+        bereich: str,
+        subdept: str = "",
+        location_filter: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        band = shift_band if shift_band in ("F", "S", "N") else "F"
+        try:
+            wd_idx = datetime.strptime(plan_date, "%Y-%m-%d").weekday()
+        except ValueError:
+            wd_idx = 0
+        day_key = ["mo", "di", "mi", "do", "fr", "sa", "so"][wd_idx]
+        flag_col = f"{day_key}_{band.lower()}"
+
+        av_list = self.list_employee_availabilities(location_filter=location_filter)
+        pairs = self.list_crew_compatibility_pairs()
+        with self._connect() as conn:
+            absent_ids = {
+                int(r["employee_id"])
+                for r in conn.execute(
+                    "SELECT employee_id FROM time_entries WHERE work_date = ? AND entry_type = 'ABSENCE'",
+                    (plan_date,),
+                ).fetchall()
+            }
+            already_ids = {
+                int(r["employee_id"])
+                for r in conn.execute(
+                    "SELECT employee_id FROM shift_plan_entries WHERE plan_date = ? AND shift_band = ?",
+                    (plan_date, band),
+                ).fetchall()
+            }
+
+        emp_map = {int(e["id"]): e for e in self.list_employees(include_inactive=False)}
+        selected: List[Dict[str, Any]] = []
+        notes: List[str] = []
+        for av in av_list:
+            eid = int(av["employee_id"])
+            if eid in absent_ids or eid in already_ids:
+                continue
+            emp = emp_map.get(eid) or {}
+            emp_bereich = (emp.get("default_bereich") or av.get("default_bereich") or "").strip()
+            emp_sub = (emp.get("default_subdept") or "").strip()
+            if bereich and bereich != "Alle" and emp_bereich != bereich:
+                continue
+            if subdept and subdept != "Alle" and emp_sub != subdept:
+                continue
+            if not int(av.get(flag_col, 1) or 0):
+                continue
+
+            has_conflict = False
+            qual_hint = ""
+            for chosen in selected:
+                cid = int(chosen["employee_id"])
+                pkey = (min(eid, cid), max(eid, cid))
+                pinfo = pairs.get(pkey)
+                if not pinfo:
+                    continue
+                if pinfo.get("state") == "conflict":
+                    has_conflict = True
+                    notes.append(f"Konflikt übersprungen: {av['nachname']} ↔ {chosen['nachname']}")
+                    break
+                if pinfo.get("state") == "qual":
+                    qual_hint = pinfo.get("reason") or "Qualifikationshinweis"
+            if has_conflict:
+                continue
+            selected.append({
+                "employee_id": eid,
+                "pos_nr": av.get("pos_nr") or "",
+                "nachname": av.get("nachname") or "",
+                "vorname": av.get("vorname") or "",
+                "default_bereich": emp_bereich,
+                "default_subdept": emp_sub,
+                "location_name": emp.get("location_name") or "",
+                "note": qual_hint or "Vorplanung (Orientierung)",
+            })
+        return {"candidates": selected, "notes": notes}
+
+    def list_shift_plan_entries(
+        self,
+        plan_date: str,
+        shift_band: Optional[str] = None,
+        location_filter: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        sql = """
+            SELECT sp.*, e.pos_nr, e.nachname, e.vorname, e.default_bereich, e.default_subdept, e.location_name
+            FROM shift_plan_entries sp
+            JOIN employees e ON e.id = sp.employee_id
+            WHERE sp.plan_date = ?
+        """
+        params: List[Any] = [plan_date]
+        if shift_band and shift_band in ("F", "S", "N"):
+            sql += " AND sp.shift_band = ?"
+            params.append(shift_band)
+        if location_filter and location_filter != "Alle":
+            sql += " AND e.location_name = ?"
+            params.append(location_filter)
+        sql += " ORDER BY sp.shift_band ASC, sp.bereich ASC, sp.subdept ASC, e.nachname ASC, e.vorname ASC"
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def upsert_shift_plan_entry(
+        self,
+        actor_username: str,
+        plan_date: str,
+        shift_band: str,
+        employee_id: int,
+        bereich: str,
+        subdept: str = "",
+        source: str = "manual",
+        note: str = "",
+    ) -> Tuple[bool, str]:
+        band = shift_band if shift_band in ("F", "S", "N") else "F"
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            emp = conn.execute("SELECT pos_nr, nachname, vorname FROM employees WHERE id = ?", (int(employee_id),)).fetchone()
+            if not emp:
+                return False, "Mitarbeiter nicht gefunden."
+            conn.execute(
+                """
+                INSERT INTO shift_plan_entries (plan_date, shift_band, bereich, subdept, employee_id, source, note, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(plan_date, shift_band, employee_id) DO UPDATE SET
+                    bereich = excluded.bereich,
+                    subdept = excluded.subdept,
+                    source = excluded.source,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (plan_date, band, (bereich or "").strip(), (subdept or "").strip(), int(employee_id), source, (note or "").strip(), now),
+            )
+            target_lbl = f"{emp['nachname']}, {emp['vorname']} ({plan_date} {band})"
+            dest_lbl = f"{bereich} / {subdept}".strip(" /")
+            self._write_audit(conn, actor_username, "SHIFT_PLAN_SAVE", "shift_plan", int(employee_id), target_lbl, f"Zugewiesen: {dest_lbl} ({source})")
+        return True, "Dienstplan-Eintrag gespeichert."
+
+    def delete_shift_plan_entry(self, actor_username: str, plan_entry_id: int) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM shift_plan_entries WHERE id = ?", (int(plan_entry_id),)).fetchone()
+            if not row:
+                return False, "Eintrag nicht gefunden."
+            conn.execute("DELETE FROM shift_plan_entries WHERE id = ?", (int(plan_entry_id),))
+            self._write_audit(conn, actor_username, "SHIFT_PLAN_SAVE", "shift_plan", int(plan_entry_id), f"Plan #{plan_entry_id}", "Aus Schichtplan entfernt")
+        return True, "Eintrag aus dem Dienstplan entfernt."
