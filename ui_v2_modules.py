@@ -3,6 +3,7 @@ from typing import Any, Callable, Dict, List, Optional
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -1102,6 +1103,7 @@ class PlanningV2WorkbenchWidget(QWidget):
         v.addLayout(top)
 
         self.ub_table = QTableWidget(1, 7)
+        self.ub_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.ub_table.setMaximumHeight(86)
         self.ub_table.cellClicked.connect(self._on_ub_day_clicked)
         self.ub_detail_lbl = QLabel("Klick auf einen Tageswert (z. B. 3/1..3 oder UB) zeigt die zugeordneten Personen.")
@@ -1111,6 +1113,8 @@ class PlanningV2WorkbenchWidget(QWidget):
         v.addWidget(self.ub_detail_lbl)
 
         self.prop_table = QTableWidget(0, 6)
+        self.prop_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.prop_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.prop_table.setHorizontalHeaderLabels(["Datum", "Schicht", "Personal-Nr.", "Mitarbeiter", "Zeitfenster", "Status / Hinweis"])
         self.prop_table.horizontalHeader().setStretchLastSection(True)
         v.addWidget(self.prop_table, 1)
@@ -1134,7 +1138,17 @@ class PlanningV2WorkbenchWidget(QWidget):
         self.st_max = QSpinBox()
         self.st_max.setRange(1, 50)
         self.st_max.setValue(3)
+        self._editing_shift_def_id: Optional[int] = None
+        self._shift_defs_cache: List[Dict[str, Any]] = []
         self.st_helper = QCheckBox("Als frei definierbare Hilfsschicht kennzeichnen")
+        self.st_day_chks: Dict[str, QCheckBox] = {}
+        days_row = QHBoxLayout()
+        for dk, dlbl in [("mo", "Mo"), ("di", "Di"), ("mi", "Mi"), ("do", "Do"), ("fr", "Fr"), ("sa", "Sa"), ("so", "So")]:
+            cb = QCheckBox(dlbl)
+            cb.setChecked(True)
+            self.st_day_chks[dk] = cb
+            days_row.addWidget(cb)
+        days_row.addStretch()
         form.addRow("Kürzel*:", self.st_code)
         form.addRow("Bezeichnung*:", self.st_name)
         form.addRow("Bereich (leer = alle):", self.st_bereich)
@@ -1142,22 +1156,29 @@ class PlanningV2WorkbenchWidget(QWidget):
         form.addRow("Ende (HH:MM, inkl. Nacht):", self.st_end)
         form.addRow("Min. Besetzung (UB darunter):", self.st_min)
         form.addRow("Max. Besetzung:", self.st_max)
+        form.addRow("Einsatztage (Mo–So):", days_row)
         form.addRow("", self.st_helper)
         v.addLayout(form)
 
         row = QHBoxLayout()
-        btn_save = QPushButton("Schichtvorlage speichern")
-        btn_save.clicked.connect(self._on_save_shift_def)
+        self.btn_save_st = QPushButton("Schichtvorlage speichern")
+        self.btn_save_st.clicked.connect(self._on_save_shift_def)
+        btn_clear_st = QPushButton("Neu / Leeren")
+        btn_clear_st.clicked.connect(self._clear_shift_def_form)
         btn_del = QPushButton("Ausgewählte Vorlage löschen")
         btn_del.clicked.connect(self._on_delete_shift_def)
-        row.addWidget(btn_save)
+        row.addWidget(self.btn_save_st)
+        row.addWidget(btn_clear_st)
         row.addWidget(btn_del)
         row.addStretch()
         v.addLayout(row)
 
-        self.st_table = QTableWidget(0, 6)
-        self.st_table.setHorizontalHeaderLabels(["Kürzel", "Bezeichnung", "Bereich", "Zeit", "Min / Max", "Typ"])
+        self.st_table = QTableWidget(0, 7)
+        self.st_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.st_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.st_table.setHorizontalHeaderLabels(["Kürzel", "Bezeichnung", "Bereich", "Zeit", "Min / Max", "Tage", "Typ"])
         self.st_table.horizontalHeader().setStretchLastSection(True)
+        self.st_table.cellDoubleClicked.connect(self._on_shift_def_double_click)
         v.addWidget(self.st_table, 1)
         return w
 
@@ -1213,6 +1234,8 @@ class PlanningV2WorkbenchWidget(QWidget):
         v.addLayout(row)
 
         self.lv_table = QTableWidget(0, 7)
+        self.lv_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.lv_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.lv_table.setHorizontalHeaderLabels(["Mitarbeiter", "Art", "Von", "Bis", "AT", "Resturlaub", "Status"])
         self.lv_table.horizontalHeader().setStretchLastSection(True)
         v.addWidget(self.lv_table, 1)
@@ -1241,14 +1264,23 @@ class PlanningV2WorkbenchWidget(QWidget):
             if idx >= 0:
                 self.wk_shift_cb.setCurrentIndex(idx)
 
+        self._shift_defs_cache = list(sdefs)
         self.st_table.setRowCount(len(sdefs))
         for r_i, sd in enumerate(sdefs):
+            d_list = [d.strip().lower() for d in str(sd.get("active_days") or "mo,di,mi,do,fr,sa,so").split(",") if d.strip()]
+            if d_list == ["mo", "di", "mi", "do", "fr", "sa", "so"]:
+                days_txt = "Mo–So"
+            elif d_list == ["mo", "di", "mi", "do", "fr"]:
+                days_txt = "Mo–Fr"
+            else:
+                days_txt = ",".join(x.capitalize() for x in d_list)
             vals = [
                 str(sd["code"]),
                 str(sd["name"]),
                 str(sd.get("bereich") or "Alle"),
                 f"{sd['start_hhmm']}–{sd['end_hhmm']}",
                 f"{sd['min_crew']} / {sd['max_crew']}",
+                days_txt,
                 "Hilfsschicht" if sd.get("is_helper") else "Regelschicht",
             ]
             for c_i, txt in enumerate(vals):
@@ -1295,7 +1327,10 @@ class PlanningV2WorkbenchWidget(QWidget):
         for c_i, s in enumerate(sums):
             it = QTableWidgetItem(s["label"])
             it.setTextAlignment(Qt.AlignCenter)
-            if s["is_ub"]:
+            if s.get("is_inactive_day"):
+                it.setBackground(QColor("#E2E8F0"))
+                it.setForeground(QColor("#475569"))
+            elif s["is_ub"]:
                 it.setBackground(QColor("#7F1D1D"))
                 it.setForeground(QColor("#FFFFFF"))
             else:
@@ -1365,9 +1400,42 @@ class PlanningV2WorkbenchWidget(QWidget):
         if ok:
             self.on_changed_cb()
 
+    def _clear_shift_def_form(self) -> None:
+        self._editing_shift_def_id = None
+        self.st_code.clear()
+        self.st_name.clear()
+        self.st_bereich.setCurrentText("")
+        self.st_start.setText("06:00")
+        self.st_end.setText("14:00")
+        self.st_min.setValue(1)
+        self.st_max.setValue(3)
+        self.st_helper.setChecked(False)
+        for cb in self.st_day_chks.values():
+            cb.setChecked(True)
+        self.btn_save_st.setText("Schichtvorlage speichern")
+
+    def _on_shift_def_double_click(self, row: int, _col: int) -> None:
+        if 0 <= row < len(self._shift_defs_cache):
+            sd = self._shift_defs_cache[row]
+            did = sd.get("id")
+            self._editing_shift_def_id = int(did) if did else None
+            self.st_code.setText(str(sd.get("code") or ""))
+            self.st_name.setText(str(sd.get("name") or ""))
+            self.st_bereich.setCurrentText(str(sd.get("bereich") or ""))
+            self.st_start.setText(str(sd.get("start_hhmm") or "06:00"))
+            self.st_end.setText(str(sd.get("end_hhmm") or "14:00"))
+            self.st_min.setValue(int(sd.get("min_crew") or 1))
+            self.st_max.setValue(int(sd.get("max_crew") or 3))
+            self.st_helper.setChecked(bool(sd.get("is_helper")))
+            d_set = {d.strip().lower() for d in str(sd.get("active_days") or "mo,di,mi,do,fr,sa,so").split(",") if d.strip()}
+            for dk, cb in self.st_day_chks.items():
+                cb.setChecked(dk in d_set)
+            self.btn_save_st.setText("Schichtvorlage aktualisieren" if self._editing_shift_def_id else "Schichtvorlage speichern")
+
     def _on_save_shift_def(self) -> None:
         if not self.ensure_unlocked_cb():
             return
+        sel_days = [dk for dk, cb in self.st_day_chks.items() if cb.isChecked()]
         ok, msg = self.repo.save_shift_definition(
             self.get_actor_cb(),
             {
@@ -1379,10 +1447,13 @@ class PlanningV2WorkbenchWidget(QWidget):
                 "min_crew": self.st_min.value(),
                 "max_crew": self.st_max.value(),
                 "is_helper": self.st_helper.isChecked(),
+                "active_days": sel_days,
             },
+            def_id=self._editing_shift_def_id,
         )
         (self._msg.information if ok else self._msg.warning)(self, "Schichtvorlage", msg)
         if ok:
+            self._clear_shift_def_form()
             self.reload_all()
             self.on_changed_cb()
 

@@ -319,6 +319,7 @@ class DatabaseRepository:
                     min_crew INTEGER NOT NULL DEFAULT 1,
                     max_crew INTEGER NOT NULL DEFAULT 2,
                     is_helper INTEGER NOT NULL DEFAULT 0,
+                    active_days TEXT NOT NULL DEFAULT 'mo,di,mi,do,fr,sa,so',
                     is_active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
@@ -372,6 +373,9 @@ class DatabaseRepository:
                 conn.execute("ALTER TABLE shift_plan_entries ADD COLUMN coverage_state TEXT NOT NULL DEFAULT 'full'")
             if 'is_exception' not in sp_cols:
                 conn.execute("ALTER TABLE shift_plan_entries ADD COLUMN is_exception INTEGER NOT NULL DEFAULT 0")
+            sd_cols = {r[1] for r in conn.execute('PRAGMA table_info(shift_definitions)').fetchall()}
+            if 'active_days' not in sd_cols:
+                conn.execute("ALTER TABLE shift_definitions ADD COLUMN active_days TEXT NOT NULL DEFAULT 'mo,di,mi,do,fr,sa,so'")
 
             if conn.execute("SELECT COUNT(*) AS cnt FROM departments").fetchone()["cnt"] == 0:
                 for idx, area_name in enumerate(DEFAULT_AREAS, start=1):
@@ -1876,9 +1880,9 @@ class DatabaseRepository:
             rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
         if not rows and not include_inactive:
             return [
-                {"id": 0, "code": "F", "name": "Frühschicht", "bereich": "", "subdept": "", "start_hhmm": "06:00", "end_hhmm": "14:00", "min_crew": 1, "max_crew": 3, "is_helper": 0, "is_active": 1},
-                {"id": 0, "code": "S", "name": "Spätschicht", "bereich": "", "subdept": "", "start_hhmm": "14:00", "end_hhmm": "22:00", "min_crew": 1, "max_crew": 3, "is_helper": 0, "is_active": 1},
-                {"id": 0, "code": "N", "name": "Nachtschicht", "bereich": "", "subdept": "", "start_hhmm": "22:00", "end_hhmm": "06:00", "min_crew": 1, "max_crew": 2, "is_helper": 0, "is_active": 1},
+                {"id": 0, "code": "F", "name": "Frühschicht", "bereich": "", "subdept": "", "start_hhmm": "06:00", "end_hhmm": "14:00", "min_crew": 1, "max_crew": 3, "is_helper": 0, "active_days": "mo,di,mi,do,fr,sa,so", "is_active": 1},
+                {"id": 0, "code": "S", "name": "Spätschicht", "bereich": "", "subdept": "", "start_hhmm": "14:00", "end_hhmm": "22:00", "min_crew": 1, "max_crew": 3, "is_helper": 0, "active_days": "mo,di,mi,do,fr,sa,so", "is_active": 1},
+                {"id": 0, "code": "N", "name": "Nachtschicht", "bereich": "", "subdept": "", "start_hhmm": "22:00", "end_hhmm": "06:00", "min_crew": 1, "max_crew": 2, "is_helper": 0, "active_days": "mo,di,mi,do,fr,sa,so", "is_active": 1},
             ]
         return rows
 
@@ -1894,21 +1898,28 @@ class DatabaseRepository:
         bereich = (data.get("bereich") or "").strip()
         subdept = (data.get("subdept") or "").strip()
         is_helper = 1 if data.get("is_helper") else 0
+        raw_days = data.get("active_days")
+        if isinstance(raw_days, (list, tuple, set)):
+            active_days = ",".join([str(d).strip().lower() for d in raw_days if str(d).strip().lower() in ("mo", "di", "mi", "do", "fr", "sa", "so")])
+        else:
+            active_days = str(raw_days or "mo,di,mi,do,fr,sa,so").strip().lower()
+        if not active_days:
+            return False, "Bitte mindestens einen Wochentag (Mo–So) für die Schichtvorlage auswählen."
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         try:
             with self._connect() as conn:
                 if def_id:
                     conn.execute(
-                        "UPDATE shift_definitions SET code=?, name=?, bereich=?, subdept=?, start_hhmm=?, end_hhmm=?, min_crew=?, max_crew=?, is_helper=? WHERE id=?",
-                        (code, name, bereich, subdept, start_hhmm, end_hhmm, min_c, max_c, is_helper, int(def_id)),
+                        "UPDATE shift_definitions SET code=?, name=?, bereich=?, subdept=?, start_hhmm=?, end_hhmm=?, min_crew=?, max_crew=?, is_helper=?, active_days=? WHERE id=?",
+                        (code, name, bereich, subdept, start_hhmm, end_hhmm, min_c, max_c, is_helper, active_days, int(def_id)),
                     )
-                    self._write_audit(conn, actor_username, "SHIFT_TPL_SAVE", "shift_definition", int(def_id), code, f"{name} ({start_hhmm}-{end_hhmm}, Min {min_c}/Max {max_c})")
+                    self._write_audit(conn, actor_username, "SHIFT_TPL_SAVE", "shift_definition", int(def_id), code, f"{name} ({start_hhmm}-{end_hhmm}, Min {min_c}/Max {max_c}, Tage={active_days})")
                     return True, f"Schichtvorlage '{code}' aktualisiert."
                 cur = conn.execute(
-                    "INSERT INTO shift_definitions (code, name, bereich, subdept, start_hhmm, end_hhmm, min_crew, max_crew, is_helper, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
-                    (code, name, bereich, subdept, start_hhmm, end_hhmm, min_c, max_c, is_helper, now),
+                    "INSERT INTO shift_definitions (code, name, bereich, subdept, start_hhmm, end_hhmm, min_crew, max_crew, is_helper, active_days, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                    (code, name, bereich, subdept, start_hhmm, end_hhmm, min_c, max_c, is_helper, active_days, now),
                 )
-                self._write_audit(conn, actor_username, "SHIFT_TPL_SAVE", "shift_definition", cur.lastrowid, code, f"{name} ({start_hhmm}-{end_hhmm}, Min {min_c}/Max {max_c}, Hilfsschicht={is_helper})")
+                self._write_audit(conn, actor_username, "SHIFT_TPL_SAVE", "shift_definition", cur.lastrowid, code, f"{name} ({start_hhmm}-{end_hhmm}, Min {min_c}/Max {max_c}, Hilfsschicht={is_helper}, Tage={active_days})")
                 return True, f"Schichtvorlage '{code}' gespeichert."
         except sqlite3.IntegrityError:
             return False, f"Schichtkürzel '{code}' existiert bereits."
@@ -1971,9 +1982,26 @@ class DatabaseRepository:
 
         min_crew = int(sdef.get("min_crew", 1) or 0)
         max_crew = max(min_crew, int(sdef.get("max_crew", max(1, min_crew)) or min_crew))
+        active_day_set = {
+            d.strip().lower()
+            for d in str(sdef.get("active_days") or "mo,di,mi,do,fr,sa,so").split(",")
+            if d.strip()
+        }
 
         for d_idx, ds in enumerate(week_dates):
             dkey = day_keys[d_idx]
+            if dkey not in active_day_set:
+                day_summaries.append({
+                    "date": ds,
+                    "shift_code": shift_code,
+                    "count": 0,
+                    "min_crew": 0,
+                    "max_crew": 0,
+                    "is_ub": False,
+                    "is_inactive_day": True,
+                    "label": "frei",
+                })
+                continue
             existing_today = [
                 r for r in existing_week
                 if r["plan_date"] == ds and r["shift_band"] == shift_code

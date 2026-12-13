@@ -4,7 +4,7 @@ import sys
 from typing import Any, Dict, Optional, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v2.2.3"
+APP_VERSION = "v2.2.4"
 TARGET_DB_SCHEMA_VERSION = 2
 
 GERMAN_STATES = [

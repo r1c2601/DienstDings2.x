@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -446,6 +447,7 @@ class MainWindow(QMainWindow):
 
         self.daily_table = QTableWidget(0, 9)
         self.daily_table.setHorizontalHeaderLabels(["PNr", "Nachname", "Vorname", "Bereich", "Kommen", "Gehen", "Pause", "Netto", "Notiz"])
+        self.daily_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.daily_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.daily_table.setSelectionMode(QTableWidget.ExtendedSelection)
         self.daily_table.cellDoubleClicked.connect(lambda r, c: self._on_edit_selected_entry())
@@ -653,6 +655,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(top)
 
         self.month_table = QTableWidget(0, 5)
+        self.month_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.month_table.setHorizontalHeaderLabels(["PNr", "Mitarbeiter", "Ist", "Soll", "Saldo"])
         layout.addWidget(self.month_table, 1)
         return page
@@ -706,6 +709,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(top)
 
         self.emp_table = QTableWidget(0, 8)
+        self.emp_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.emp_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.emp_table.setSelectionMode(QTableWidget.ExtendedSelection)
         self.emp_table.setHorizontalHeaderLabels(["PNr", "Seriennummer PSA", "Nachname", "Vorname", "Wochenstd.", "Bereich", "Unterabteilung", "Standort"])
@@ -1229,6 +1233,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
         layout.addWidget(QLabel("Änderungsprotokoll (Audit-Log)"))
         self.audit_table = QTableWidget(0, 5)
+        self.audit_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.audit_table.setHorizontalHeaderLabels(["Zeitpunkt", "Benutzer", "Aktion", "Ziel", "Details"])
         layout.addWidget(self.audit_table, 1)
         return page
