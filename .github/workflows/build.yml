@@ -33,6 +33,6 @@ jobs:
       - name: Fertige Windows-App als ZIP-Artifact bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: Zeiterfassung_v2.3.0_Windows
+          name: Zeiterfassung_v2.3.1_Windows
           path: dist/Zeiterfassung/
           retention-days: 30
