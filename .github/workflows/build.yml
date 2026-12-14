@@ -1,6 +1,8 @@
-name: Build Windows & Linux Release
+name: Build Windows Release
 
 on:
+  push:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -22,62 +24,15 @@ jobs:
 
       - name: Windows EXE mit PyInstaller bauen
         run: |
-          pyinstaller --noconfirm --noconsole --onedir --name "Stempeldings" --paths . `
-            --hidden-import main_window --hidden-import config --hidden-import database `
-            --hidden-import core_v2 --hidden-import holidays_util --hidden-import pdf_export `
-            --hidden-import qr_util --hidden-import sound_util --hidden-import ui_dialogs `
-            --hidden-import ui_handover_v2 --hidden-import ui_v2_modules `
-            --hidden-import pg_migration --hidden-import ui_pg_migration `
-            --collect-all PySide6 --collect-all reportlab --collect-all psycopg main.py
-          New-Item -ItemType Directory -Force -Path "dist\Stempeldings\data" | Out-Null
-          New-Item -ItemType Directory -Force -Path "dist\Stempeldings\backups" | Out-Null
-          New-Item -ItemType Directory -Force -Path "dist\Stempeldings\logs" | Out-Null
-          New-Item -ItemType Directory -Force -Path "dist\Stempeldings\templates" | Out-Null
-          New-Item -ItemType Directory -Force -Path "dist\Stempeldings\exports" | Out-Null
-          if (Test-Path "README.md") { Copy-Item "README.md" "dist\Stempeldings\" -Force }
-          if (Test-Path "ANLEITUNG.txt") { Copy-Item "ANLEITUNG.txt" "dist\Stempeldings\" -Force }
-          if (Test-Path ".env.example") { Copy-Item ".env.example" "dist\Stempeldings\" -Force }
+          pyinstaller --noconfirm --noconsole --onedir --name "Zeiterfassung" --paths . --hidden-import main_window --hidden-import config --hidden-import database --hidden-import holidays_util --hidden-import pdf_export --hidden-import qr_util --hidden-import sound_util --hidden-import ui_dialogs --hidden-import pg_migration --hidden-import ui_pg_migration --collect-all PySide6 --collect-all reportlab --collect-all psycopg main.py
+          New-Item -ItemType Directory -Force -Path "dist\Zeiterfassung\data" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist\Zeiterfassung\backups" | Out-Null
+          if (Test-Path "README.md") { Copy-Item "README.md" "dist\Zeiterfassung\" -Force }
+          if (Test-Path "ANLEITUNG.txt") { Copy-Item "ANLEITUNG.txt" "dist\Zeiterfassung\" -Force }
 
-      - name: Fertige Windows-App als Artifact bereitstellen
+      - name: Fertige Windows-App als ZIP-Artifact bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: Stempeldings_v2.2.4_Windows
-          path: dist/Stempeldings/
-          retention-days: 30
-
-  build-linux:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Repository auschecken
-        uses: actions/checkout@v4
-
-      - name: Python 3.12 einrichten
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: System- und Python-Pakete installieren
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libegl1 libxkbcommon-x11-0 libxcb-cursor0
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
-
-      - name: Linux-Binary mit PyInstaller bauen
-        run: |
-          pyinstaller --noconfirm --noconsole --onedir --name "Stempeldings" --paths . \
-            --hidden-import main_window --hidden-import config --hidden-import database \
-            --hidden-import core_v2 --hidden-import holidays_util --hidden-import pdf_export \
-            --hidden-import qr_util --hidden-import sound_util --hidden-import ui_dialogs \
-            --hidden-import ui_handover_v2 --hidden-import ui_v2_modules \
-            --hidden-import pg_migration --hidden-import ui_pg_migration \
-            --collect-all PySide6 --collect-all reportlab --collect-all psycopg main.py
-          mkdir -p dist/Stempeldings/data dist/Stempeldings/backups dist/Stempeldings/logs dist/Stempeldings/templates dist/Stempeldings/exports
-          cp -f README.md ANLEITUNG.txt .env.example dist/Stempeldings/ || true
-
-      - name: Fertige Linux-App als Artifact bereitstellen
-        uses: actions/upload-artifact@v4
-        with:
-          name: Stempeldings_v2.2.4_Linux
-          path: dist/Stempeldings/
+          name: Zeiterfassung_v2.3.0_Windows
+          path: dist/Zeiterfassung/
           retention-days: 30
