@@ -78,7 +78,10 @@ def export_qr_strip_pdf(
         return False, f"Fehler beim Erstellen des QR-Streifen-PDFs: {exc}"
 
 
-def generate_qr_label_image(emp: Dict[str, Any], tape_mm: int = 12) -> Tuple[bool, str, bytes]:
+def generate_qr_label_image(
+    emp: Dict[str, Any],
+    tape_mm: int = 12,
+) -> Tuple[bool, str, bytes]:
     pos_nr = (emp.get("pos_nr") or "").strip()
     nachname = (emp.get("nachname") or "").strip()
     vorname = (emp.get("vorname") or "").strip()

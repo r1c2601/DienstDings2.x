@@ -3,6 +3,7 @@ import sys
 
 
 def play_scan_sound(kind: str = "ok") -> None:
+    """Akustisches Feedback beim Scan; faellt bei fehlendem Audio-Geraet still ab."""
     try:
         if os.name == "nt":
             import winsound

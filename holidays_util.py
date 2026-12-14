@@ -46,21 +46,35 @@ def get_german_holidays(year: int, state: str = "Sachsen") -> Dict[date, str]:
 
     if st in ("Bayern", "Baden-Württemberg", "Sachsen-Anhalt"):
         holidays[date(year, 1, 6)] = "Heilige Drei Könige"
+
     if st in ("Berlin", "Mecklenburg-Vorpommern"):
         holidays[date(year, 3, 8)] = "Internationaler Frauentag"
+
     if st in ("Baden-Württemberg", "Bayern", "Hessen", "Nordrhein-Westfalen", "Rheinland-Pfalz", "Saarland"):
         holidays[easter + timedelta(days=60)] = "Fronleichnam"
+
     if st == "Bayern":
         holidays[date(year, 8, 15)] = "Mariä Himmelfahrt"
+
     if st in ("Thüringen", "Sachsen-Anhalt"):
         holidays[date(year, 9, 20)] = "Weltkindertag"
+
     if st in (
-        "Brandenburg", "Bremen", "Hamburg", "Mecklenburg-Vorpommern",
-        "Niedersachsen", "Sachsen", "Sachsen-Anhalt", "Schleswig-Holstein", "Thüringen",
+        "Brandenburg",
+        "Bremen",
+        "Hamburg",
+        "Mecklenburg-Vorpommern",
+        "Niedersachsen",
+        "Sachsen",
+        "Sachsen-Anhalt",
+        "Schleswig-Holstein",
+        "Thüringen",
     ):
         holidays[date(year, 10, 31)] = "Reformationstag"
+
     if st in ("Baden-Württemberg", "Bayern", "Nordrhein-Westfalen", "Rheinland-Pfalz", "Saarland"):
         holidays[date(year, 11, 1)] = "Allerheiligen"
+
     if st == "Sachsen":
         holidays[_repentance_day(year)] = "Buß- und Bettag"
 
